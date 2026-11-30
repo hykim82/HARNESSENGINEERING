@@ -1,0 +1,981 @@
+// HYK-390-auth-enforce-1 (판정 #20261201-0540a 2): 영수증 «진위 차단» -- 이미 있는
+// 진위 그림자 판정(HYK-390 + HYK-392) 뒤에 «표지 하나»(`receipt-auth-enforce.json` ·
+// 배달 원장과 같은 폴더 · 기본 꺼짐)로 거부 갈래를 짓는다. 이 시험이 고정하는 것:
+//   ⓑ 표지 판정(켜짐은 JSON 객체 ∧ enabled 정확히 true 뿐 · 사유 토큰은 경우마다 다름)
+//   ⓒ 꺼짐(기본) = 병합 전과 같음(위조 · 조회 실패 · 포인터 불일치 · 포인터 부재가 «통과 +
+//      그림자 기록만» · 기대값은 이 파일에 손으로 적었다)
+//   ⓓ 켜짐 = CODER · REVIEW 소비만 거부(사유 코드 + 부작용 0) · AUTHENTIC · 손 정정 고정
+//      두 줄 · PM(역할 밖)은 통과
+//   소비 출력의 «진위 차단 켜짐/꺼짐(사유 토큰)» 한 줄 · 실 CLI 입구(자식 프로세스 · TZ=UTC)
+//
+// ⛔실제 `.harness` · 관제실 · 실제 배달 원장 · 실제 Orca(`orca`) · 실제 표지 파일을
+// 읽거나 만들지 않는다 -- 입력은 전부 mkdtemp 합성 원장 · 합성 포인터 · 주입 조회 stub 이다.
+// 자식 프로세스 칸은 PATH 에서 orca 가 있는 디렉터리를 뺀 환경 + TZ=UTC 로 띄운다.
+// ⛔이 파일은 일부러 «이름공간 import»(`import * as`)만 쓴다 -- 새 export 가 없는 base 위에서도
+// 파일이 로드되어 칸마다 따로 빨갛게 되도록(RED 먼저). 소비 입구(scripts/relay)는 import 하지
+// 않고(eslint 경계) 자식 프로세스로만 구동한다.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  existsSync,
+  rmSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
+import { join, dirname, delimiter, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import * as hs from "./relay-handshake.mjs";
+import { isolatedChildEnv } from "./admission-ledger-env-isolation.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const HANDSHAKE_SRC = join(HERE, "relay-handshake.mjs");
+const ENTRY_PATH = join(HERE, "..", "relay", "relay-consume.mjs");
+const OLD_CLI_PATH = HANDSHAKE_SRC;
+const SHADOW_SUFFIX = ".auth-shadow.jsonl";
+const SHADOW_FALLBACK_NAME = "dispatch-receipt-auth-shadow.jsonl";
+const FLAG_NAME = "receipt-auth-enforce.json";
+
+const SCRATCH_ROOT = mkdtempSync(join(tmpdir(), "hyk390-enforce-"));
+after(() => {
+  rmSync(SCRATCH_ROOT, { recursive: true, force: true });
+});
+
+// ---- 시각 도우미(TZ 와 무관: 전부 UTC 접근자 + KST 는 +9h 로 직접 계산) -------------
+function p2(n) {
+  return String(n).padStart(2, "0");
+}
+function kstMinute(ms) {
+  const d = new Date(ms + 9 * 60 * 60 * 1000);
+  return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`;
+}
+function kstSecond(ms) {
+  const d = new Date(ms + 9 * 60 * 60 * 1000);
+  return `${kstMinute(ms)}:${p2(d.getUTCSeconds())} KST`;
+}
+
+const NOW_MS = Date.now();
+const DROPPED_MS = Math.floor((NOW_MS - 30 * 60 * 1000) / 1000) * 1000;
+const DONE_MS = Math.floor((NOW_MS - 10 * 60 * 1000) / 1000) * 1000;
+const RECORDED_MS = DROPPED_MS + 60 * 1000;
+
+const LABEL = "HYK-390-E";
+const RUNTIME_ID = "task_eeeeeeeeeeee";
+const DISPATCH_ID = "ctx_enforce_1";
+const PANE =
+  "11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222";
+const OTHER_PANE =
+  "99999999-9999-9999-9999-999999999999:88888888-8888-8888-8888-888888888888";
+
+// 손으로 적은 기대값(새 코드에서 뽑지 않는다).
+const OK_REASON = `relay handshake ok for ${LABEL}`;
+const CODE = {
+  UNAUTHENTIC: "DISPATCH_RECORD_UNAUTHENTIC",
+  LOOKUP_FAILED: "DISPATCH_AUTH_LOOKUP_FAILED",
+  POINTER_MISMATCH: "DISPATCH_LEDGER_POINTER_MISMATCH",
+  POINTER_ABSENT: "DISPATCH_LEDGER_POINTER_ABSENT",
+};
+const ON_LINE =
+  "receipt-auth-enforce: 진위 차단 켜짐(RECEIPT_AUTH_ENFORCE_ENABLED) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)";
+const offLine = (token) =>
+  `receipt-auth-enforce: 진위 차단 꺼짐(${token}) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)`;
+const FLAG_ON = '{"enabled": true}';
+
+// ---- 합성 세계 -------------------------------------------------------------------
+// <root>/wt/.harness = harnessDir(좌석 워크트리 안) · <root>/ctrl = 관제실 모사(원장 + 표지).
+function makeWorld(prefix) {
+  const root = mkdtempSync(join(SCRATCH_ROOT, prefix));
+  const wt = join(root, "wt");
+  const harnessDir = join(wt, ".harness");
+  const ctrl = join(root, "ctrl");
+  mkdirSync(harnessDir, { recursive: true });
+  mkdirSync(ctrl, { recursive: true });
+  return {
+    root,
+    wt,
+    harnessDir,
+    ctrl,
+    ledgerPath: join(ctrl, "receipts.jsonl"),
+    flagPath: join(ctrl, FLAG_NAME),
+  };
+}
+function g1Block() {
+  return `dispatch_verified: yes\ntask_id_from_dispatch: ${RUNTIME_ID}\npane_match: ${PANE} == ${PANE} ? 일치\n`;
+}
+function writeRound(
+  w,
+  { prefix = "coder", roleName = "CODER", label = LABEL, extra = "" } = {},
+) {
+  writeFileSync(
+    join(w.harnessDir, `${prefix}-task.md`),
+    `task_id: ${label}\ndropped_at: ${kstMinute(DROPPED_MS)} KST\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(w.harnessDir, `${prefix}.md`),
+    `task_id: ${label}\n${extra}${g1Block()}\n>>> DONE: ${roleName} @ ${kstSecond(DONE_MS)}\ndone_stamped_by: finalize-done\n`,
+    "utf8",
+  );
+}
+function receipt(over = {}) {
+  return {
+    recorded_at: new Date(RECORDED_MS).toISOString(),
+    runtime_task_id: RUNTIME_ID,
+    dispatch_id: DISPATCH_ID,
+    assignee_pane_key: PANE,
+    dispatch_timestamp_utc: new Date(DROPPED_MS).toISOString(),
+    dispatch_timestamp_source: "response.dispatched_at",
+    role: "coder",
+    harness_task_label: LABEL,
+    ...over,
+  };
+}
+function writeLedger(path, records) {
+  writeFileSync(
+    path,
+    records.map((r) => `${JSON.stringify(r)}\n`).join(""),
+    "utf8",
+  );
+}
+function writePointer(w, value) {
+  writeFileSync(join(w.harnessDir, "dispatch-receipt-path.txt"), value, "utf8");
+}
+function setFlag(w, text) {
+  writeFileSync(w.flagPath, text, "utf8");
+}
+function readShadow(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l));
+}
+// 정상 세계 1개(원장 + 포인터 + 라운드 파일).
+function normalWorld(prefix, { flag } = {}) {
+  const w = makeWorld(prefix);
+  writeRound(w);
+  writeLedger(w.ledgerPath, [receipt()]);
+  writePointer(w, w.ledgerPath);
+  if (flag !== undefined) setFlag(w, flag);
+  return w;
+}
+
+// ---- 합성 Orca 응답 stub(주입 · 실 orca 0) --------------------------------------
+const found = (over = {}) => ({
+  ok: true,
+  found: true,
+  dispatch: {
+    id: DISPATCH_ID,
+    task_id: RUNTIME_ID,
+    assignee_pane_key: PANE,
+    ...(over.dispatch ?? {}),
+  },
+  ...(over.top ?? {}),
+});
+function recordingStub(response) {
+  const calls = [];
+  const fn = (arg) => {
+    calls.push(arg);
+    return typeof response === "function" ? response(arg) : response;
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+// ---- 소비 구동: 표지 결선 + 표준 출력 줄 잡기 ------------------------------------
+function captureLogs(fn) {
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    return { result: fn(), lines };
+  } finally {
+    console.log = original;
+  }
+}
+// 소비 입구(relay-consume.mjs 의 wireReceiptAuthEnforce)와 «같은 결선» -- scripts/check 는
+// scripts/relay 를 import 할 수 없어(eslint 경계) 같은 꼴(실 fs 를 읽는 판정 함수 주입)을
+// 여기서 직접 한다. 입구 자체는 아래 «CLI» 칸(자식 프로세스 · 실 입구)과
+// relay-consume.test.mjs 의 결선 칸이 구동한다.
+function wireEnforce(fallbackDir) {
+  return hs.configureReceiptAuthEnforceDefaults({
+    judgeFlag: (ledgerPath) =>
+      hs.judgeReceiptAuthEnforceFlag({
+        ledgerPath,
+        fallbackDir,
+        existsFn: existsSync,
+        readFn: readFileSync,
+      }),
+  });
+}
+// 표지를 결선한 채(= 소비 입구가 하는 일) 프로덕션 진입점 checkRelayHandshake 를 구동한다.
+function consume(w, opts = {}) {
+  const { role = "coder", wire = true, fallbackDir, ...rest } = opts;
+  const explicit =
+    "explicitLedger" in opts ? opts.explicitLedger : w.ledgerPath;
+  delete rest.explicitLedger;
+  const previous = wire ? wireEnforce(fallbackDir) : undefined;
+  try {
+    return captureLogs(() =>
+      hs.checkRelayHandshake({
+        role,
+        harnessDir: w.harnessDir,
+        now: NOW_MS,
+        ...(explicit ? { dispatchLedgerPath: explicit } : {}),
+        ...rest,
+      }),
+    );
+  } finally {
+    if (wire) hs.configureReceiptAuthEnforceDefaults(previous);
+  }
+}
+const enforceLines = (lines) =>
+  lines.filter((l) => l.startsWith("receipt-auth-enforce:"));
+
+// 폴더 지문(상대 경로 -> sha256) -- 부작용 0 대조용.
+function snapshot(dir) {
+  const out = {};
+  const walk = (d) => {
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else
+        out[relative(dir, p).replace(/\\/g, "/")] = createHash("sha256")
+          .update(readFileSync(p))
+          .digest("hex");
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+// ======================================================================================
+// ⓑ 표지 판정 -- 경우마다 사유 토큰이 다르다(표지 칸 표)
+// ======================================================================================
+function judgeFlagWith(setup, extra = {}) {
+  const dir = mkdtempSync(join(SCRATCH_ROOT, "flag-"));
+  setup(join(dir, FLAG_NAME), dir);
+  return hs.judgeReceiptAuthEnforceFlag({
+    ledgerPath: join(dir, "receipts.jsonl"),
+    existsFn: existsSync,
+    readFn: readFileSync,
+    ...extra,
+  });
+}
+const put = (text) => (flagPath) => writeFileSync(flagPath, text, "utf8");
+for (const [name, setup, expected] of [
+  ["파일 없음", () => {}, { on: false, reason: "RECEIPT_AUTH_ENFORCE_ABSENT" }],
+  ["빈 파일", put(""), { on: false, reason: "RECEIPT_AUTH_ENFORCE_EMPTY" }],
+  ["공백뿐", put(" \n\t"), { on: false, reason: "RECEIPT_AUTH_ENFORCE_EMPTY" }],
+  [
+    "폴더",
+    (flagPath) => mkdirSync(flagPath),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_IS_DIRECTORY" },
+  ],
+  [
+    "깨진 JSON",
+    put('{"enabled": tru'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NOT_JSON" },
+  ],
+  [
+    "배열",
+    put('[{"enabled": true}]'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_VALUE_IS_ARRAY" },
+  ],
+  [
+    "문자열",
+    put('"true"'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_VALUE_IS_STRING" },
+  ],
+  [
+    "숫자",
+    put("1"),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_VALUE_IS_NUMBER" },
+  ],
+  [
+    "null",
+    put("null"),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NOT_OBJECT" },
+  ],
+  [
+    "불리언 최상위",
+    put("true"),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NOT_OBJECT" },
+  ],
+  [
+    "키 없음 {}",
+    put("{}"),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ENABLED_KEY_MISSING" },
+  ],
+  [
+    "enabled:false",
+    put('{"enabled": false}'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE" },
+  ],
+  [
+    'enabled:"true"(문자열)',
+    put('{"enabled": "true"}'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE" },
+  ],
+  [
+    "enabled:1(숫자)",
+    put('{"enabled": 1}'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE" },
+  ],
+  [
+    "enabled:null",
+    put('{"enabled": null}'),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE" },
+  ],
+  [
+    "enabled:true",
+    put('{"enabled": true}'),
+    { on: true, reason: "RECEIPT_AUTH_ENFORCE_ENABLED" },
+  ],
+  [
+    "enabled:true + 다른 키(켜짐은 이 한 조건뿐 · 다른 키는 무관)",
+    put('{"enabled": true, "note": "x"}'),
+    { on: true, reason: "RECEIPT_AUTH_ENFORCE_ENABLED" },
+  ],
+]) {
+  test(`(ⓑ 표지-${name}) -> ${expected.on ? "켜짐" : "꺼짐"} · ${expected.reason}`, () => {
+    assert.deepEqual(judgeFlagWith(setup), expected);
+  });
+}
+
+test("(ⓑ 표지-원장 경로 없음) 원장 경로도 대체 폴더도 없으면 꺼짐 · NO_LEDGER_PATH (던지지 않는다)", () => {
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      ledgerPath: undefined,
+      existsFn: () => true,
+      readFn: () => FLAG_ON,
+    }),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH" },
+  );
+});
+
+test("(ⓑ 표지-대체 폴더) 원장 경로가 없을 때만 주입된 대체 폴더의 표지를 본다 · 원장 경로가 있으면 대체 폴더는 무시", () => {
+  const withFlag = mkdtempSync(join(SCRATCH_ROOT, "fb-on-"));
+  writeFileSync(join(withFlag, FLAG_NAME), FLAG_ON, "utf8");
+  const without = mkdtempSync(join(SCRATCH_ROOT, "fb-off-"));
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      ledgerPath: undefined,
+      fallbackDir: withFlag,
+      existsFn: existsSync,
+      readFn: readFileSync,
+    }),
+    { on: true, reason: "RECEIPT_AUTH_ENFORCE_ENABLED" },
+  );
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      ledgerPath: join(without, "receipts.jsonl"),
+      fallbackDir: withFlag,
+      existsFn: existsSync,
+      readFn: readFileSync,
+    }),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_ABSENT" },
+    "원장 경로가 있으면 그 폴더만 본다(대체 폴더의 켜짐 표지는 무시)",
+  );
+});
+
+test("(ⓑ 표지-읽기 실패) 읽기 · 존재 확인이 던지면 꺼짐 + READ_FAILED(던지지 않는다)", () => {
+  const ledgerPath = join(SCRATCH_ROOT, "x", "receipts.jsonl");
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      ledgerPath,
+      existsFn: () => true,
+      readFn: () => {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      },
+    }),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_READ_FAILED" },
+  );
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      ledgerPath,
+      existsFn: () => {
+        throw new Error("boom");
+      },
+      readFn: () => FLAG_ON,
+    }),
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_READ_FAILED" },
+  );
+});
+
+test("(ⓑ 표지-토큰) 사유 토큰은 얼린 상수 14종 · 서로 다르고 모두 RECEIPT_AUTH_ENFORCE_ 로 시작", () => {
+  const values = Object.values(hs.RECEIPT_AUTH_ENFORCE_REASON);
+  assert.equal(values.length, 14);
+  assert.equal(new Set(values).size, 14);
+  assert.ok(values.every((v) => v.startsWith("RECEIPT_AUTH_ENFORCE_")));
+  assert.equal(Object.isFrozen(hs.RECEIPT_AUTH_ENFORCE_REASON), true);
+  assert.equal(hs.RECEIPT_AUTH_ENFORCE_FLAG_FILENAME, FLAG_NAME);
+});
+
+// ======================================================================================
+// ⓒ 꺼짐(기본) = 병합 전과 같음 -- 네 경우 모두 «통과 + 그림자 기록만»
+// ======================================================================================
+function assertOffNeutral({ result, lines }, tokenExpected) {
+  assert.equal(result.ok, true, `꺼짐이면 통과: ${result.reason}`);
+  assert.equal(result.reason, OK_REASON);
+  assert.deepEqual(enforceLines(lines), [offLine(tokenExpected)]);
+}
+
+test("(ⓒ 꺼짐-위조) 표지 파일 없음 + 위조 줄(Orca 에 없는 dispatch) -> 소비 ok:true · 사유 무변 · 그림자 UNAUTHENTIC 기록 · 꺼짐 줄 1개", () => {
+  const w = normalWorld("off-forged-");
+  const out = consume(w, {
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_ABSENT");
+  const rows = readShadow(w.ledgerPath + SHADOW_SUFFIX);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].verdict, "DISPATCH_RECORD_UNAUTHENTIC");
+});
+
+test("(ⓒ 꺼짐-조회 실패) 표지 파일 없음 + Orca 조회 실패 -> 소비 ok:true · 사유 무변 · 그림자 LOOKUP_FAILED 기록", () => {
+  const w = normalWorld("off-lookup-");
+  const out = consume(w, {
+    orcaDispatchLookup: recordingStub({
+      ok: false,
+      reason: "runtime unavailable",
+    }),
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_ABSENT");
+  const rows = readShadow(w.ledgerPath + SHADOW_SUFFIX);
+  assert.equal(rows[0].verdict, "DISPATCH_AUTH_LOOKUP_FAILED");
+});
+
+test("(ⓒ 꺼짐-포인터 불일치) 표지 파일 없음 + 명시 원장과 워커 포인터가 다름 -> 소비 ok:true · 그림자 POINTER_MISMATCH 기록", () => {
+  const w = normalWorld("off-mismatch-");
+  writePointer(w, join(w.wt, "my-own-ledger.jsonl"));
+  const out = consume(w, { orcaDispatchLookup: recordingStub(found()) });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_ABSENT");
+  const rows = readShadow(w.ledgerPath + SHADOW_SUFFIX);
+  assert.equal(rows[0].verdict, "DISPATCH_LEDGER_POINTER_MISMATCH");
+});
+
+test("(ⓒ 꺼짐-포인터 부재) 원장 경로가 전혀 없음(명시 0 · 포인터 0) -> 소비 ok:true · 그림자 LEDGER_POINTER_ABSENT 기록 · 사유 NO_LEDGER_PATH", () => {
+  const w = makeWorld("off-absent-");
+  writeRound(w);
+  const stub = recordingStub(found());
+  const out = consume(w, {
+    explicitLedger: undefined,
+    orcaDispatchLookup: stub,
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH");
+  const rows = readShadow(join(w.harnessDir, SHADOW_FALLBACK_NAME));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].verdict, "LEDGER_POINTER_ABSENT");
+  assert.equal(stub.calls.length, 0);
+});
+
+for (const [name, text, token] of [
+  [
+    "enabled:false",
+    '{"enabled": false}',
+    "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE",
+  ],
+  [
+    'enabled:"true"',
+    '{"enabled": "true"}',
+    "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE",
+  ],
+  ["깨진 JSON", "{", "RECEIPT_AUTH_ENFORCE_NOT_JSON"],
+  ["빈 파일", "", "RECEIPT_AUTH_ENFORCE_EMPTY"],
+]) {
+  test(`(ⓒ 꺼짐-표지 ${name}) 표지가 있어도 켜짐이 아니면 위조 줄이 통과 · 꺼짐 줄에 사유 토큰`, () => {
+    const w = normalWorld("off-flag-", { flag: text });
+    const out = consume(w, {
+      orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+    });
+    assertOffNeutral(out, token);
+  });
+}
+
+test("(ⓒ 꺼짐-미결선) 입구가 표지를 결선하지 않으면(옛 CLI 직접 실행 모양) 표지 파일이 켜짐이어도 코어는 읽지 않는다 · 꺼짐 줄도 없다 -- 병합 전과 바이트 동일", () => {
+  const w = normalWorld("off-unwired-", { flag: FLAG_ON });
+  const out = consume(w, {
+    wire: false,
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assert.equal(out.result.ok, true);
+  assert.equal(out.result.reason, OK_REASON);
+  assert.deepEqual(enforceLines(out.lines), []);
+});
+
+// ======================================================================================
+// ⓓ 켜짐 = 거부(CODER · REVIEW 소비만)
+// ======================================================================================
+function assertRefused({ result, lines }, code, { keyIncludes } = {}) {
+  assert.equal(result.ok, false, "켜짐 + 위반 -> ok:false");
+  assert.equal(result.state, code);
+  assert.ok(
+    result.reason.startsWith(
+      `${code} (HYK-390/HYK-392 진위 차단 켜짐 RECEIPT_AUTH_ENFORCE_ENABLED)`,
+    ),
+    `사유가 코드로 시작: ${result.reason}`,
+  );
+  assert.ok(result.reason.includes("부작용 0"));
+  if (keyIncludes) assert.ok(result.reason.includes(keyIncludes));
+  assert.deepEqual(enforceLines(lines), [ON_LINE], "켜짐 줄 정확히 1개");
+}
+
+test("(ⓓ 켜짐-위조 T1) 지어낸 dispatch(Orca 에 없음) -> ok:false · DISPATCH_RECORD_UNAUTHENTIC · 불일치 키 dispatch_id", () => {
+  const w = normalWorld("on-forged-", { flag: FLAG_ON });
+  const out = consume(w, {
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertRefused(out, CODE.UNAUTHENTIC, { keyIncludes: "[dispatch_id]" });
+  assert.equal(
+    readShadow(w.ledgerPath + SHADOW_SUFFIX).length,
+    1,
+    "그림자 기록은 그대로 1줄",
+  );
+});
+
+for (const [name, dispatchOver, key] of [
+  ["pane", { assignee_pane_key: OTHER_PANE }, "assignee_pane_key"],
+  ["runtime task_id", { task_id: "task_ffffffffffff" }, "runtime_task_id"],
+]) {
+  test(`(ⓓ 켜짐-불일치 T3-${name}) Orca 기록과 ${name} 가 다르다 -> ok:false · DISPATCH_RECORD_UNAUTHENTIC · 키 ${key}`, () => {
+    const w = normalWorld("on-t3-", { flag: FLAG_ON });
+    const out = consume(w, {
+      orcaDispatchLookup: recordingStub(found({ dispatch: dispatchOver })),
+    });
+    assertRefused(out, CODE.UNAUTHENTIC, { keyIncludes: `[${key}]` });
+  });
+}
+
+test("(ⓓ 켜짐-재생 T4) 진짜 id 인데 Orca 가 실어 준 task 본문에 이 라벨이 없다 -> ok:false · UNAUTHENTIC · harness_task_label", () => {
+  const w = normalWorld("on-t4-", { flag: FLAG_ON });
+  const out = consume(w, {
+    orcaDispatchLookup: recordingStub(
+      found({ top: { taskText: "task_id: HYK-OTHER-1\n" } }),
+    ),
+  });
+  assertRefused(out, CODE.UNAUTHENTIC, { keyIncludes: "harness_task_label" });
+});
+
+for (const [name, stub] of [
+  [
+    "ok:false 응답(런타임 부재 T6)",
+    () => ({ ok: false, reason: "runtime unavailable" }),
+  ],
+  [
+    "예외",
+    () => {
+      throw new Error("spawn orca ENOENT");
+    },
+  ],
+]) {
+  test(`(ⓓ 켜짐-조회 실패 T6) Orca 조회 ${name} -> ok:false · DISPATCH_AUTH_LOOKUP_FAILED(UNAUTHENTIC 아님)`, () => {
+    const w = normalWorld("on-lookup-", { flag: FLAG_ON });
+    const out = consume(w, { orcaDispatchLookup: stub });
+    assertRefused(out, CODE.LOOKUP_FAILED);
+    assert.notEqual(out.result.state, CODE.UNAUTHENTIC);
+  });
+}
+
+test("(ⓓ 켜짐-조회 미결선) 조회 함수가 없으면(lookup_not_wired) -> 조회 실패 = ok:false · DISPATCH_AUTH_LOOKUP_FAILED", () => {
+  const w = normalWorld("on-notwired-", { flag: FLAG_ON });
+  const out = consume(w, {});
+  assertRefused(out, CODE.LOOKUP_FAILED, { keyIncludes: "lookup_not_wired" });
+});
+
+test("(ⓓ 켜짐-포인터 불일치 T5a) 명시 원장과 워커 포인터가 다르다 -> ok:false · DISPATCH_LEDGER_POINTER_MISMATCH · 조회 0", () => {
+  const w = normalWorld("on-t5a-", { flag: FLAG_ON });
+  writePointer(w, join(w.wt, "my-own-ledger.jsonl"));
+  const stub = recordingStub(found());
+  const out = consume(w, { orcaDispatchLookup: stub });
+  assertRefused(out, CODE.POINTER_MISMATCH, {
+    keyIncludes: "[ledger_pointer]",
+  });
+  assert.equal(stub.calls.length, 0, "포인터 우회는 Orca 조회 전에 가려진다");
+});
+
+test("(ⓓ 켜짐-포인터 불일치 T5b) 포인터가 워크트리 «안» 위조 원장(표지가 그 옆에 있음)을 가리킨다 -> ok:false · DISPATCH_LEDGER_POINTER_MISMATCH", () => {
+  const w = makeWorld("on-t5b-");
+  writeRound(w);
+  const forgedDir = join(w.wt, "forged");
+  mkdirSync(forgedDir);
+  const forged = join(forgedDir, "ledger.jsonl");
+  writeLedger(forged, [receipt({ dispatch_id: "forged-never-dispatched" })]);
+  writeFileSync(join(forgedDir, FLAG_NAME), FLAG_ON, "utf8");
+  writePointer(w, forged);
+  const out = consume(w, {
+    explicitLedger: undefined,
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertRefused(out, CODE.POINTER_MISMATCH);
+});
+
+test("(ⓓ 켜짐-포인터 부재 HYK-392) 원장 경로가 전혀 없고(명시 0 · 포인터 0) 표지가 대체 폴더에서 켜짐 -> ok:false · DISPATCH_LEDGER_POINTER_ABSENT", () => {
+  const w = makeWorld("on-absent-");
+  writeRound(w);
+  setFlag(w, FLAG_ON);
+  const stub = recordingStub(found());
+  const out = consume(w, {
+    explicitLedger: undefined,
+    fallbackDir: w.ctrl,
+    orcaDispatchLookup: stub,
+  });
+  assertRefused(out, CODE.POINTER_ABSENT);
+  assert.equal(stub.calls.length, 0);
+  const rows = readShadow(join(w.harnessDir, SHADOW_FALLBACK_NAME));
+  assert.equal(
+    rows[0].verdict,
+    "LEDGER_POINTER_ABSENT",
+    "그림자 기록의 판정 값은 그대로",
+  );
+});
+
+test("(ⓓ 켜짐-포인터 부재 · 표지 자리를 모름) 원장 경로도 대체 폴더도 없으면 표지를 찾을 수 없어 꺼짐 -> 통과(기록만) · NO_LEDGER_PATH", () => {
+  const w = makeWorld("on-absent-nofb-");
+  writeRound(w);
+  setFlag(w, FLAG_ON);
+  const out = consume(w, {
+    explicitLedger: undefined,
+    orcaDispatchLookup: recordingStub(found()),
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH");
+});
+
+test("(ⓓ 켜짐-그림자 판정 불능) 그림자 기록 쓰기가 예외(기록 경로가 디렉터리)면 «모른다» -> 켜짐은 ok:false · DISPATCH_AUTH_LOOKUP_FAILED, 꺼짐은 그대로 ok:true", () => {
+  const on = normalWorld("on-throw-", { flag: FLAG_ON });
+  mkdirSync(on.ledgerPath + SHADOW_SUFFIX);
+  const onOut = consume(on, { orcaDispatchLookup: recordingStub(found()) });
+  assertRefused(onOut, CODE.LOOKUP_FAILED, { keyIncludes: "판정 불능" });
+  const off = normalWorld("off-throw-");
+  mkdirSync(off.ledgerPath + SHADOW_SUFFIX);
+  const offOut = consume(off, { orcaDispatchLookup: recordingStub(found()) });
+  assertOffNeutral(offOut, "RECEIPT_AUTH_ENFORCE_ABSENT");
+});
+
+// ---- 켜짐이어도 통과하는 것 ------------------------------------------------------------
+test("(ⓓ 켜짐-통과 T2) 정상 줄 + 일치 stub -> ok:true · AUTHENTIC · 켜짐 줄 1개", () => {
+  const w = normalWorld("on-ok-", { flag: FLAG_ON });
+  const stub = recordingStub(found());
+  const { result, lines } = consume(w, { orcaDispatchLookup: stub });
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.reason, OK_REASON);
+  assert.deepEqual(enforceLines(lines), [ON_LINE]);
+  assert.equal(stub.calls.length, 1);
+  assert.equal(
+    readShadow(w.ledgerPath + SHADOW_SUFFIX)[0].verdict,
+    "AUTHENTIC",
+  );
+});
+
+const FIXED_HAND_CORRECTIONS = [
+  { dispatch_id: "ctx_899b3d4cc47f", harness_task_label: "HYK-285-wake-1" },
+  {
+    dispatch_id: "ctx_fcdd887df48b",
+    harness_task_label: "HYK-285-wake-review-1",
+  },
+];
+for (const [i, fixed] of FIXED_HAND_CORRECTIONS.entries()) {
+  test(`(ⓓ 켜짐-통과 T7 고정 ${i + 1}) 08-18 손 정정 줄(${fixed.harness_task_label}) -> ok:true · HAND_CORRECTION_EXISTING · Orca 조회 0`, () => {
+    const w = makeWorld("on-hand-");
+    writeRound(w, { label: fixed.harness_task_label });
+    writeLedger(w.ledgerPath, [
+      receipt({
+        ...fixed,
+        correction: "hand",
+        correction_authority: "owner",
+        correction_reason: "x",
+      }),
+    ]);
+    writePointer(w, w.ledgerPath);
+    setFlag(w, FLAG_ON);
+    const stub = recordingStub({ ok: true, found: false }); // 조회됐다면 UNAUTHENTIC
+    const { result, lines } = consume(w, { orcaDispatchLookup: stub });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(
+      result.reason,
+      `relay handshake ok for ${fixed.harness_task_label}`,
+    );
+    assert.deepEqual(enforceLines(lines), [ON_LINE]);
+    assert.equal(stub.calls.length, 0);
+    assert.equal(
+      readShadow(w.ledgerPath + SHADOW_SUFFIX)[0].verdict,
+      "HAND_CORRECTION_EXISTING",
+    );
+  });
+}
+
+test("(ⓓ 켜짐-통과 T7 목록 밖) correction* 키가 있어도 고정 목록 밖이면 일반 판정 -> 위조 줄이면 거부", () => {
+  const w = makeWorld("on-hand-out-");
+  writeRound(w);
+  writeLedger(w.ledgerPath, [receipt({ correction: "hand" })]);
+  writePointer(w, w.ledgerPath);
+  setFlag(w, FLAG_ON);
+  const out = consume(w, {
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertRefused(out, CODE.UNAUTHENTIC);
+});
+
+test("(ⓓ 켜짐-통과 PM) PM 소비는 위조 줄이어도 켜져도 지금과 같다 -- 역할 밖(그림자 기록 0 · 조회 0)", () => {
+  const w = makeWorld("on-pm-");
+  writeRound(w, { prefix: "pm", roleName: "PM" });
+  writeLedger(w.ledgerPath, [receipt({ role: "pm" })]);
+  writePointer(w, w.ledgerPath);
+  setFlag(w, FLAG_ON);
+  const stub = recordingStub({ ok: true, found: false });
+  const { result, lines } = consume(w, {
+    role: "pm",
+    orcaDispatchLookup: stub,
+  });
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.reason, OK_REASON);
+  assert.deepEqual(enforceLines(lines), [ON_LINE]);
+  assert.equal(stub.calls.length, 0);
+  assert.equal(readShadow(w.ledgerPath + SHADOW_SUFFIX).length, 0);
+});
+
+test("(ⓓ 켜짐-통과 VERIFY) VERIFY 소비도 역할 밖 -> 통과", () => {
+  const w = makeWorld("on-verify-");
+  writeRound(w, { prefix: "verify", roleName: "VERIFY" });
+  writeLedger(w.ledgerPath, [receipt({ role: "verify" })]);
+  writePointer(w, w.ledgerPath);
+  setFlag(w, FLAG_ON);
+  const { result } = consume(w, {
+    role: "verify",
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assert.equal(result.ok, true, result.reason);
+});
+
+// REVIEW 라운드는 «판정 대상 커밋» 결속(HYK-383)이 있어 합성 워크트리가 git 저장소여야
+// 한다 -- mkdtemp 안에서 빈 커밋 1개만 만든다(원격 0 · 훅 0 · 서명 0 · GIT_* 상속 0).
+function initSyntheticGitHead(dir) {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("GIT_")) delete env[k];
+  const emptyHooks = mkdtempSync(join(SCRATCH_ROOT, "nohooks-"));
+  const git = (args) =>
+    spawnSync(
+      "git",
+      [
+        "-c",
+        `core.hooksPath=${emptyHooks}`,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd: dir, encoding: "utf8", env },
+    );
+  assert.equal(git(["init", "-q"]).status, 0);
+  assert.equal(git(["commit", "-q", "--allow-empty", "-m", "x"]).status, 0);
+  const head = git(["rev-parse", "HEAD"]);
+  assert.equal(head.status, 0);
+  return head.stdout.trim();
+}
+
+test("(ⓓ 켜짐-REVIEW) REVIEW 소비도 거부 대상 -- 위조 줄이면 ok:false · DISPATCH_RECORD_UNAUTHENTIC", () => {
+  const w = makeWorld("on-review-");
+  const head = initSyntheticGitHead(w.wt);
+  writeRound(w, {
+    prefix: "review",
+    roleName: "REVIEW",
+    extra: `for: HYK-390-E-coder-1\nverdict: approved\nhead_commit: ${head}\n`,
+  });
+  writeFileSync(
+    join(w.harnessDir, "review-task.md"),
+    `task_id: ${LABEL}\ndropped_at: ${kstMinute(DROPPED_MS)} KST\nhead_commit: ${head}\n`,
+    "utf8",
+  );
+  writeLedger(w.ledgerPath, [receipt({ role: "review" })]);
+  writePointer(w, w.ledgerPath);
+  setFlag(w, FLAG_ON);
+  const out = consume(w, {
+    role: "review",
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertRefused(out, CODE.UNAUTHENTIC);
+  const rows = readShadow(w.ledgerPath + SHADOW_SUFFIX);
+  assert.equal(rows[0].role, "review");
+});
+
+// ======================================================================================
+// 거부 때 소비 부작용 0(원장 반납 · 소비 영수증 · 봉투 보관) -- 통과 때는 부작용이 있다
+// ======================================================================================
+test("(ⓓ 부작용) 켜짐 거부 때 harnessDir · 원장 폴더에 «그림자 기록 1줄» 말고 아무것도 생기거나 바뀌지 않는다(통과 소비는 더 쓴다)", () => {
+  // 통과 소비(대조군): 같은 세계 · 켜짐 · 일치 stub -> 부작용 파일이 생긴다.
+  const ok = normalWorld("se-ok-", { flag: FLAG_ON });
+  const okBefore = { h: snapshot(ok.harnessDir), c: snapshot(ok.ctrl) };
+  const passed = consume(ok, { orcaDispatchLookup: recordingStub(found()) });
+  assert.equal(passed.result.ok, true, passed.result.reason);
+  const okAfter = { h: snapshot(ok.harnessDir), c: snapshot(ok.ctrl) };
+  const okNewHarness = Object.keys(okAfter.h).filter(
+    (k) => okBefore.h[k] !== okAfter.h[k],
+  );
+  assert.ok(
+    okNewHarness.length > 1,
+    `통과 소비는 부작용 파일을 쓴다(대조군 · 비어 있으면 이 시험이 헛것): ${okNewHarness.join(",")}`,
+  );
+
+  // 거부 소비: 같은 모양의 세계 · 켜짐 · 위조 stub.
+  const bad = normalWorld("se-bad-", { flag: FLAG_ON });
+  const before = { h: snapshot(bad.harnessDir), c: snapshot(bad.ctrl) };
+  const refused = consume(bad, {
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assert.equal(refused.result.ok, false);
+  const after = { h: snapshot(bad.harnessDir), c: snapshot(bad.ctrl) };
+  const changedHarness = Object.keys(after.h).filter(
+    (k) => before.h[k] !== after.h[k],
+  );
+  const changedCtrl = Object.keys(after.c).filter(
+    (k) => before.c[k] !== after.c[k],
+  );
+  // 거부 «앞» 단계(DONE 줄 첫 관측 기록 · 결과 파일 판정 첫머리)가 남기는 파일 1개는
+  // 기존 거부 경로(예: G1 불일치 · 그림자 순서 시험)도 똑같이 남기는 것이다 -- 이 칸이
+  // 막는 것은 그 «뒤» 완료 부작용(원장 반납 · 소비 영수증 · 봉투 · 반려 원장 · 보관)이다.
+  assert.deepEqual(
+    changedHarness,
+    ["coder-done-first-observation.jsonl"],
+    `harnessDir 에 거부 소비가 남긴 변화: ${changedHarness.join(",")}`,
+  );
+  assert.deepEqual(
+    changedCtrl,
+    ["receipts.jsonl.auth-shadow.jsonl"],
+    "원장 폴더의 변화는 그림자 기록 파일 1개뿐(원장 줄 · 영수증 무변)",
+  );
+  assert.equal(
+    after.c["receipts.jsonl"],
+    before.c["receipts.jsonl"],
+    "원장 본체 바이트 무변",
+  );
+});
+
+// ======================================================================================
+// 소비 출력의 켜짐/꺼짐 한 줄 + 실 CLI 입구(자식 프로세스 · TZ=UTC · 실 orca 0)
+// ======================================================================================
+function envWithoutOrcaUtc() {
+  const base = { ...process.env };
+  const pathKey =
+    Object.keys(base).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const kept = String(base[pathKey] ?? "")
+    .split(delimiter)
+    .filter(
+      (dir) =>
+        dir &&
+        !["orca", "orca.exe", "orca.cmd", "orca.bat", "orca.ps1"].some((n) =>
+          existsSync(join(dir, n)),
+        ),
+    );
+  for (const k of Object.keys(base)) {
+    if (k.toLowerCase() === "path") delete base[k];
+  }
+  return {
+    ...isolatedChildEnv({ [pathKey]: kept.join(delimiter) }, base),
+    TZ: "UTC",
+  };
+}
+function runChild(scriptPath, args) {
+  const r = spawnSync(process.execPath, [scriptPath, ...args], {
+    encoding: "utf8",
+    env: envWithoutOrcaUtc(),
+  });
+  assert.equal(r.error, undefined, `spawn failed: ${r.error?.message}`);
+  assert.notEqual(r.status, null, `signal ${r.signal}`);
+  return { exit: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+test("(CLI 꺼짐) 실 입구 · 표지 없음 · 정상 줄 -> 종료 0 · 표준 출력에 꺼짐 줄 정확히 1개(사유 ABSENT) · 거부 줄 0", () => {
+  const w = normalWorld("cli-off-");
+  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
+  assert.equal(r.exit, 0, r.stderr);
+  const lines = r.stdout
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("receipt-auth-enforce:"));
+  assert.deepEqual(lines, [offLine("RECEIPT_AUTH_ENFORCE_ABSENT")]);
+  assert.equal(r.stderr.includes("DISPATCH_"), false);
+});
+
+test("(CLI 켜짐-조회 실패) 실 입구 · 표지 켜짐 · 실 orca 없음 -> 종료 1 · 표준 출력 켜짐 줄 1개 · 표준 오류에 사유 코드 DISPATCH_AUTH_LOOKUP_FAILED(조용한 거부 0)", () => {
+  const w = normalWorld("cli-on-lookup-", { flag: FLAG_ON });
+  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
+  assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.ok(r.stderr.includes("DISPATCH_AUTH_LOOKUP_FAILED"), r.stderr);
+  assert.deepEqual(
+    r.stdout
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("receipt-auth-enforce:")),
+    [ON_LINE],
+  );
+});
+
+test("(CLI 켜짐-포인터 불일치) 실 입구 · 포인터가 워크트리 안 위조 원장(표지 옆) -> 종료 1 · 표준 오류 DISPATCH_LEDGER_POINTER_MISMATCH · Orca 조회 없이 가려짐", () => {
+  const w = makeWorld("cli-on-mismatch-");
+  writeRound(w);
+  const forgedDir = join(w.wt, "forged");
+  mkdirSync(forgedDir);
+  const forged = join(forgedDir, "ledger.jsonl");
+  writeLedger(forged, [receipt({ dispatch_id: "forged-never-dispatched" })]);
+  writeFileSync(join(forgedDir, FLAG_NAME), FLAG_ON, "utf8");
+  writePointer(w, forged);
+  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
+  assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.ok(r.stderr.includes("DISPATCH_LEDGER_POINTER_MISMATCH"), r.stderr);
+});
+
+test("(CLI 옛 입구) 옛 CLI(relay-handshake.mjs 직접 실행)는 표지를 결선하지 않는다 -- 표지가 켜짐이어도 종료 0 · 켜짐/꺼짐 줄 0", () => {
+  const w = normalWorld("cli-old-", { flag: FLAG_ON });
+  const r = runChild(OLD_CLI_PATH, ["coder", w.harnessDir]);
+  assert.equal(r.exit, 0, r.stderr);
+  assert.equal(r.stdout.includes("receipt-auth-enforce:"), false);
+});
+
+// ======================================================================================
+// 소스 규율: 코어는 파일을 읽지 않는다(I/O 는 입구) · 표지 파일을 만들지 않는다
+// ======================================================================================
+test("(소스) 진위 차단 구역은 fs · 프로세스 호출이 없고 표지 파일을 쓰지 않는다 · 입구가 읽기 함수를 주입한다", () => {
+  const src = readFileSync(HANDSHAKE_SRC, "utf8");
+  const begin = src.indexOf("---- HYK-390-auth-enforce-1 «진위 차단»");
+  const end = src.indexOf("---- 「진위 차단」 END");
+  assert.ok(begin > 0 && end > begin, "구역 표지 두 개");
+  const block = src.slice(begin, end).replace(/\/\/[^\n]*/g, "");
+  assert.equal(
+    /\b(readFileSync|writeFileSync|appendFileSync|existsSync|mkdirSync|rmSync|unlinkSync|spawn|spawnSync|execFileSync|execSync)\s*\(/.test(
+      block,
+    ),
+    false,
+    "구역 안 직접 fs/프로세스 호출 0 (주입된 existsFn · readFn 만)",
+  );
+  const entry = readFileSync(ENTRY_PATH, "utf8").replace(/\/\/[^\n]*/g, "");
+  assert.equal(
+    /writeFileSync|appendFileSync|mkdirSync|unlinkSync|rmSync/.test(entry),
+    false,
+    "입구도 표지를 쓰지 않는다",
+  );
+  assert.match(entry, /existsSync/);
+  assert.match(entry, /readFileSync/);
+});
+
+test("(소스) 거부 갈래는 완료 부작용 «앞»에서 값을 돌려준다 -- 판정 호출이 runCompletionSideEffects 호출보다 앞선다", () => {
+  const src = readFileSync(HANDSHAKE_SRC, "utf8");
+  const enforceAt = src.indexOf(
+    "const enforceRefusal = judgeReceiptAuthEnforcement(",
+  );
+  const sideEffectsAt = src.indexOf(
+    "const sideEffectVerdict = runCompletionSideEffects(",
+  );
+  assert.ok(enforceAt > 0 && sideEffectsAt > 0);
+  assert.ok(enforceAt < sideEffectsAt);
+});
+
+test("(기본값) 이 저장소는 표지 파일을 만들지 않는다 -- 합성 폴더 밖 어디에도 receipt-auth-enforce.json 이 새로 생기지 않았다(시험 작업 폴더 검사)", () => {
+  assert.equal(existsSync(join(HERE, FLAG_NAME)), false);
+  assert.equal(existsSync(join(HERE, "..", "relay", FLAG_NAME)), false);
+});

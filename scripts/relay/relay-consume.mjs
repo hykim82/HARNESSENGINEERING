@@ -25,9 +25,21 @@
 // 조회 대기 상한 = 값 하나: relay-handshake.mjs 의 AUTH_SHADOW_DEFAULT_TIMEOUT_MS
 // (10초). 실 조회의 spawn 시한에도 같은 값을 건다(어댑터의 별도 기본값을 쓰지
 // 않는다). 소비 1건이 조회에 동기로 최대 이만큼 기다린다.
+//
+// HYK-390-auth-enforce-1 (판정 #20261201-0540a 2): 이 입구는 «진위 차단 표지»의 읽기
+// I/O 도 맡는다(⑶). 표지 `receipt-auth-enforce.json` 은 소비가 받은 배달 원장과 같은
+// 폴더에 있고, 이 입구가 «판정 함수» 하나(파일 읽기 포함)를 코어에 결선한다 -- 코어는
+// 파일을 읽지 않고 판정 결과({on, reason})만 받는다. 표지가 없으면(기본) 꺼짐이고
+// 소비는 병합 전과 같다(그림자 기록만) + 소비마다 «진위 차단 켜짐/꺼짐(사유)» 한 줄이
+// 찍힌다. 표지가 정확히 켜지면 CODER · REVIEW 소비에서 위조 줄 · 조회 실패 · 포인터
+// 불일치 · 포인터 부재가 거부된다(코어 쪽 갈래). ⛔이 입구는 표지를 만들거나 지우지
+// 않는다(켜기 = 한용 명시 예 뒤).
+import { existsSync, readFileSync } from "node:fs";
 import {
   AUTH_SHADOW_DEFAULT_TIMEOUT_MS,
   configureAuthShadowDefaults,
+  configureReceiptAuthEnforceDefaults,
+  judgeReceiptAuthEnforceFlag,
   runRelayHandshakeCli,
 } from "../check/relay-handshake.mjs";
 import {
@@ -48,9 +60,31 @@ export function wireAuthShadowLookup({ spawnSyncFn } = {}) {
   });
 }
 
+// 진위 차단 표지 판정을 코어에 결선한다. 반환 = 이전 기본값(시험이 되돌리는 용).
+// `existsFn` · `readFn` · `fallbackDir` 은 시험(합성 폴더)의 주입 자리다 -- 운영 호출은
+// 인자 없이 부른다(실 fs · 대체 폴더 없음). `fallbackDir` = 원장 경로가 «없는» 소비
+// (= 포인터 부재 · HYK-392)에서 표지를 찾을 폴더. 운영에는 아직 넣지 않았다 -- 그
+// 신뢰 폴더를 어디로 둘지는 켜기 판정(한용 예)과 함께 정한다(결과 파일 «열린 문제»).
+export function wireReceiptAuthEnforce({
+  existsFn = existsSync,
+  readFn = readFileSync,
+  fallbackDir,
+} = {}) {
+  return configureReceiptAuthEnforceDefaults({
+    judgeFlag: (ledgerPath) =>
+      judgeReceiptAuthEnforceFlag({
+        ledgerPath,
+        fallbackDir,
+        existsFn,
+        readFn,
+      }),
+  });
+}
+
 // 결선 + 옛 CLI 와 같은 소비. 끝에서 process.exit 를 부른다(옛 CLI 와 같다).
 export function runRelayConsume() {
   wireAuthShadowLookup();
+  wireReceiptAuthEnforce();
   runRelayHandshakeCli();
 }
 

@@ -404,12 +404,12 @@
       "test": "scripts/relay/relay-consume.test.mjs",
       "install_targets": [],
       "expected_bad": "same as relay-handshake: a mismatched task_id / stale DONE / missing task file -> exit 1 with the identical stderr (the entry only wires the receipt-authenticity Orca lookup, then calls the same consumption function)",
-      "expected_good": "same as relay-handshake: a valid round -> exit 0, identical stdout/stderr, plus a record-only receipt-authenticity row (AUTHENTIC / DISPATCH_RECORD_UNAUTHENTIC / DISPATCH_AUTH_LOOKUP_FAILED) instead of lookup_not_wired",
+      "expected_good": "same as relay-handshake: a valid round -> exit 0, identical stdout/stderr, plus a record-only receipt-authenticity row (AUTHENTIC / DISPATCH_RECORD_UNAUTHENTIC / DISPATCH_AUTH_LOOKUP_FAILED) instead of lookup_not_wired -- and exactly ONE extra stdout line per consumption: `receipt-auth-enforce: 진위 차단 꺼짐(<reason token>)` (default: flag file absent = off) or `진위 차단 켜짐(RECEIPT_AUTH_ENFORCE_ENABLED)`",
       "failure_exit": 1,
       "uncertain_exit": null,
       "owner": "ORCH",
       "claude_only": false,
-      "invocation_note": "HYK-390-auth-shadow-2: not hook-installed -- ORCH calls `node scripts/relay/relay-consume.mjs <role> <harnessDir>` at consume time instead of `node relay-handshake.mjs <role>`. Record-only shadow: lookup failure, timeout or async rejection never changes the consumption result or exit code (blocking stays off)."
+      "invocation_note": "HYK-390-auth-shadow-2: not hook-installed -- ORCH calls `node scripts/relay/relay-consume.mjs <role> <harnessDir>` at consume time instead of `node relay-handshake.mjs <role>`. Shadow default (flag OFF): lookup failure, timeout or async rejection never changes the consumption result or exit code. HYK-390-auth-enforce-1 (owner ruling #20261201-0540a 2): a refusal branch for CODER/REVIEW consumption (UNAUTHENTIC / AUTH_LOOKUP_FAILED / POINTER_MISMATCH / pointer absent HYK-392) sits behind ONE flag file `receipt-auth-enforce.json` next to the dispatch ledger -- DEFAULT OFF (absent = off; on only when the content is a JSON object and `enabled` is exactly true). This code never creates the flag file; TURNING IT ON requires the owner's explicit yes (blocking switch = careful exception). With no ledger path (pointer absent) the flag location is unknown -> off (open item, see docs/enforcement-known-gaps.md #107). Test: scripts/check/hyk390-auth-enforce.test.mjs."
     },
     {
       "id": "pm-snapshot-gate",

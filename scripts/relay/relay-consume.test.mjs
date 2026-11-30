@@ -29,6 +29,7 @@ import { spawnSync } from "node:child_process";
 import {
   checkRelayHandshake,
   configureAuthShadowDefaults,
+  configureReceiptAuthEnforceDefaults,
   AUTH_SHADOW_DEFAULT_TIMEOUT_MS,
 } from "../check/relay-handshake.mjs";
 import { isolatedChildEnv } from "../check/admission-ledger-env-isolation.mjs";
@@ -285,7 +286,20 @@ function runChild(scriptPath, args) {
 
 const scrub = (text, root) => text.split(root).join("<ROOT>");
 
-test("(입구=옛CLI) 정상 소비: 종료 코드 · 표준 출력 · 표준 오류가 같고, 그림자 기록만 달라진다(옛 = lookup_not_wired · 새 = 조회 시도)", () => {
+// HYK-390-auth-enforce-1: 새 입구는 소비마다 «진위 차단 꺼짐(사유 토큰)» 한 줄을 표준
+// 출력에 «더» 찍는다(꺼진 채 조용히 지나가지 않게). 아래 «입구 = 옛 CLI» 동등 칸의 뜻은
+// 그대로다 -- 그 줄 «한 줄»을 빼면 표준 출력이 옛 CLI 와 같다(줄 1개 추가 뜻의 고침만).
+// 옛 단언: 입구 표준 출력 == 옛 CLI 표준 출력. 새 단언: (입구 표준 출력 - 표지 줄 1개)
+// == 옛 CLI 표준 출력 · 표지 줄은 정확히 `expectLine`(0 또는 1)개.
+const ENFORCE_OFF_LINE_RE =
+  /^receipt-auth-enforce: 진위 차단 꺼짐\(RECEIPT_AUTH_ENFORCE_[A-Z_]+\) -- 표지 receipt-auth-enforce\.json\(HYK-390\/HYK-392\)\r?\n/gm;
+function stripEnforceLine(stdout, expectLine = 1) {
+  const found = stdout.match(ENFORCE_OFF_LINE_RE) ?? [];
+  assert.equal(found.length, expectLine, `표지 줄 개수 ${expectLine}`);
+  return stdout.replace(ENFORCE_OFF_LINE_RE, "");
+}
+
+test("(입구=옛CLI) 정상 소비: 종료 코드 · 표준 출력(표지 줄 1개 제외) · 표준 오류가 같고, 그림자 기록만 달라진다(옛 = lookup_not_wired · 새 = 조회 시도)", () => {
   const oldW = makeWorld("cli-old-");
   const newW = makeWorld("cli-new-");
   const oldRun = runChild(OLD_CLI_PATH, ["coder", oldW.harnessDir]);
@@ -293,7 +307,7 @@ test("(입구=옛CLI) 정상 소비: 종료 코드 · 표준 출력 · 표준 �
   assert.equal(oldRun.exit, 0, oldRun.stderr);
   assert.equal(newRun.exit, oldRun.exit);
   assert.equal(
-    scrub(newRun.stdout, newW.root),
+    scrub(stripEnforceLine(newRun.stdout), newW.root),
     scrub(oldRun.stdout, oldW.root),
   );
   assert.equal(
@@ -307,9 +321,9 @@ test("(입구=옛CLI) 정상 소비: 종료 코드 · 표준 출력 · 표준 �
   assert.notEqual(newRow.evidence.lookup_failure, "lookup_not_wired");
 });
 
-for (const [name, argvFor, setup] of [
-  ["인자 없음(사용법)", () => [], () => {}],
-  ["모르는 역할", () => ["nobody"], () => {}],
+for (const [name, argvFor, setup, expectLine] of [
+  ["인자 없음(사용법)", () => [], () => {}, 0],
+  ["모르는 역할", () => ["nobody"], () => {}, 0],
   [
     "라운드 거부(task_id 불일치 -> 종료 코드 1 · 거부 사유 stderr)",
     (w) => ["coder", w.harnessDir],
@@ -319,21 +333,26 @@ for (const [name, argvFor, setup] of [
         "task_id: HYK-OTHER\n\n>>> DONE: CODER @ 2026-01-01 00:00:00 KST\n",
         "utf8",
       ),
+    1,
   ],
   [
     "task 파일 없음",
     (w) => ["coder", join(w.root, "nowhere", ".harness")],
     () => {},
+    1,
   ],
 ]) {
-  test(`(입구=옛CLI) ${name}: 종료 코드 · 표준 출력 · 표준 오류 동등`, () => {
+  test(`(입구=옛CLI) ${name}: 종료 코드 · 표준 출력(표지 줄 ${expectLine}개 제외) · 표준 오류 동등`, () => {
     const w = makeWorld("cli-rej-");
     setup(w);
     const oldRun = runChild(OLD_CLI_PATH, argvFor(w));
     const newRun = runChild(ENTRY_PATH, argvFor(w));
     assert.equal(newRun.exit, oldRun.exit);
     assert.notEqual(oldRun.exit, 0, "거부/사용법 경로가 실제로 거부했다");
-    assert.equal(scrub(newRun.stdout, w.root), scrub(oldRun.stdout, w.root));
+    assert.equal(
+      scrub(stripEnforceLine(newRun.stdout, expectLine), w.root),
+      scrub(oldRun.stdout, w.root),
+    );
     assert.equal(scrub(newRun.stderr, w.root), scrub(oldRun.stderr, w.root));
   });
 }
@@ -366,4 +385,57 @@ test("(소스) 입구를 import 만 해서는 아무것도 실행되지 않는�
   const mod = await import("./relay-consume.mjs");
   assert.equal(typeof mod.runRelayConsume, "function");
   assert.equal(typeof mod.wireAuthShadowLookup, "function");
+  assert.equal(typeof mod.wireReceiptAuthEnforce, "function");
 });
+
+// --------------------------------------------------------------------------
+// HYK-390-auth-enforce-1: 입구의 표지 결선(wireReceiptAuthEnforce). 새 칸 -- 위 칸들의
+// 뜻은 그대로다. 합성 원장 폴더의 표지 파일만 읽는다(실 표지 0).
+// --------------------------------------------------------------------------
+test("(표지 결선) wireReceiptAuthEnforce 가 이은 판정은 «원장 옆 표지»만 읽는다 -- 없음 = 꺼짐 · {enabled:true} = 켜짐 · 이전 기본값을 돌려준다", async () => {
+  const mod = await import("./relay-consume.mjs");
+  const w = makeWorld("enforce-wire-");
+  const previous = mod.wireReceiptAuthEnforce();
+  try {
+    const first = await consumeWithCapture(w);
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.lines, [
+      "receipt-auth-enforce: 진위 차단 꺼짐(RECEIPT_AUTH_ENFORCE_ABSENT) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)",
+    ]);
+    writeFileSync(
+      join(dirname(w.ledgerPath), "receipt-auth-enforce.json"),
+      '{"enabled": true}',
+      "utf8",
+    );
+    const second = await consumeWithCapture(w);
+    assert.deepEqual(second.lines, [
+      "receipt-auth-enforce: 진위 차단 켜짐(RECEIPT_AUTH_ENFORCE_ENABLED) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)",
+    ]);
+    // 켜짐 + 조회 미결선(이 칸은 그림자 조회를 안 이었다) = 조회 실패 -> 거부.
+    assert.equal(second.ok, false);
+    assert.match(second.reason, /^DISPATCH_AUTH_LOOKUP_FAILED /);
+  } finally {
+    configureReceiptAuthEnforceDefaults(previous);
+  }
+  assert.deepEqual(
+    Object.keys(previous),
+    [],
+    "결선 전 기본값은 빈 객체(미결선 = 꺼짐)",
+  );
+});
+
+async function consumeWithCapture(w) {
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    const res = consumeInProcess(w);
+    return {
+      ok: res.ok,
+      reason: res.reason,
+      lines: lines.filter((l) => l.startsWith("receipt-auth-enforce:")),
+    };
+  } finally {
+    console.log = original;
+  }
+}

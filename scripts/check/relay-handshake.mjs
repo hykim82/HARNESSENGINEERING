@@ -3439,6 +3439,190 @@ export function configureAuthShadowDefaults(next = {}) {
   return previous;
 }
 
+// ---- HYK-390-auth-enforce-1 «진위 차단» (판정 #20261201-0540a 2) ---------------
+// 위 그림자 판정의 «거부 갈래» 하나를 표지 `receipt-auth-enforce.json` 뒤에 둔다.
+// 표지 기본값 = 꺼짐(파일 없음 = 꺼짐 = 병합 전과 같은 «기록만» 소비). 켜짐 = 내용이
+// JSON 객체 ∧ `enabled` 가 정확히 불리언 true 일 때뿐이고 그 밖 전부 꺼짐이다 --
+// 사유 토큰은 경우마다 다르다. 이 코드는 표지 파일을 만들거나 지우지 않는다(켜기 =
+// 한용 명시 예 뒤 · 차단 전환 신중 예외). ⛔I/O 는 relay 쪽 소비 입구(relay-consume.mjs)
+// 가 «주입 함수»로만 넣는다 -- 이 구역은 순수 판정이고 파일을 읽지 않는다.
+// 판정 꼴은 scripts/supervisor/watch-run.mjs 의 judgeLinearBindingFlag 를 «복제»했다
+// (공용 도우미로 뽑지 않는다 · 그 파일 무접촉).
+export const RECEIPT_AUTH_ENFORCE_FLAG_FILENAME = "receipt-auth-enforce.json";
+export const RECEIPT_AUTH_ENFORCE_REASON = Object.freeze({
+  ENABLED: "RECEIPT_AUTH_ENFORCE_ENABLED",
+  ABSENT: "RECEIPT_AUTH_ENFORCE_ABSENT",
+  NO_LEDGER_PATH: "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH",
+  IS_DIRECTORY: "RECEIPT_AUTH_ENFORCE_IS_DIRECTORY",
+  EMPTY: "RECEIPT_AUTH_ENFORCE_EMPTY",
+  NOT_JSON: "RECEIPT_AUTH_ENFORCE_NOT_JSON",
+  VALUE_IS_ARRAY: "RECEIPT_AUTH_ENFORCE_VALUE_IS_ARRAY",
+  VALUE_IS_STRING: "RECEIPT_AUTH_ENFORCE_VALUE_IS_STRING",
+  VALUE_IS_NUMBER: "RECEIPT_AUTH_ENFORCE_VALUE_IS_NUMBER",
+  NOT_OBJECT: "RECEIPT_AUTH_ENFORCE_NOT_OBJECT",
+  ENABLED_KEY_MISSING: "RECEIPT_AUTH_ENFORCE_ENABLED_KEY_MISSING",
+  ENABLED_NOT_TRUE: "RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE",
+  READ_FAILED: "RECEIPT_AUTH_ENFORCE_READ_FAILED",
+  JUDGE_FAILED: "RECEIPT_AUTH_ENFORCE_JUDGE_FAILED",
+});
+
+// 켜졌을 때 «거부 사유 코드». 그림자 판정 값 → 소비 거부 코드. 앞 셋은 그림자 판정
+// 이름과 같고, 포인터 부재(HYK-392)만 «거부용» 이름 DISPATCH_LEDGER_POINTER_ABSENT
+// 를 새로 쓴다(그림자 기록의 판정 값 LEDGER_POINTER_ABSENT 는 그대로 -- 기록 줄 무변).
+export const RECEIPT_AUTH_ENFORCE_REFUSAL_CODE = Object.freeze({
+  UNAUTHENTIC: "DISPATCH_RECORD_UNAUTHENTIC",
+  LOOKUP_FAILED: "DISPATCH_AUTH_LOOKUP_FAILED",
+  POINTER_MISMATCH: "DISPATCH_LEDGER_POINTER_MISMATCH",
+  POINTER_ABSENT: "DISPATCH_LEDGER_POINTER_ABSENT",
+});
+// AUTHENTIC · HAND_CORRECTION_EXISTING(고정 두 줄) · 역할 밖(PM 등)은 이 표에 없다 = 켜져도 통과.
+const RECEIPT_AUTH_ENFORCE_REFUSAL_BY_VERDICT = new Map([
+  [
+    AUTH_SHADOW_VERDICT.UNAUTHENTIC,
+    RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.UNAUTHENTIC,
+  ],
+  [
+    AUTH_SHADOW_VERDICT.LOOKUP_FAILED,
+    RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.LOOKUP_FAILED,
+  ],
+  [
+    AUTH_SHADOW_VERDICT.POINTER_MISMATCH,
+    RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.POINTER_MISMATCH,
+  ],
+  [
+    AUTH_SHADOW_VERDICT.POINTER_ABSENT,
+    RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.POINTER_ABSENT,
+  ],
+]);
+
+// 존재 · 읽기 단계(fail-closed = 꺼짐). 읽을 수 없으면 여기서 끝난다.
+function readReceiptAuthEnforceFlagRaw({ flagPath, existsFn, readFn }) {
+  const R = RECEIPT_AUTH_ENFORCE_REASON;
+  if (existsFn(flagPath) !== true) return { ok: false, reason: R.ABSENT };
+  let raw;
+  try {
+    raw = readFn(flagPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err && err.code === "EISDIR" ? R.IS_DIRECTORY : R.READ_FAILED,
+    };
+  }
+  if (typeof raw !== "string" || raw.trim() === "")
+    return { ok: false, reason: R.EMPTY };
+  return { ok: true, raw };
+}
+
+// 이미 JSON.parse 된 값의 «모양» 분류. null = 켜짐 조건 통과(JSON 객체 ∧ enabled === true).
+function classifyReceiptAuthEnforceFlagValue(parsed) {
+  const R = RECEIPT_AUTH_ENFORCE_REASON;
+  if (Array.isArray(parsed)) return R.VALUE_IS_ARRAY;
+  if (typeof parsed === "string") return R.VALUE_IS_STRING;
+  if (typeof parsed === "number") return R.VALUE_IS_NUMBER;
+  if (parsed === null || typeof parsed !== "object") return R.NOT_OBJECT;
+  if (!Object.prototype.hasOwnProperty.call(parsed, "enabled"))
+    return R.ENABLED_KEY_MISSING;
+  if (parsed.enabled !== true) return R.ENABLED_NOT_TRUE;
+  return null;
+}
+
+// 표지 판정 -> {on, reason}. 던지지 않는다. 표지 자리 = 소비가 이미 받은 «배달 원장
+// 경로» 와 같은 폴더(원장 경로가 없으면 주입된 대체 폴더 · 그것도 없으면 꺼짐).
+export function judgeReceiptAuthEnforceFlag({
+  ledgerPath,
+  fallbackDir,
+  existsFn,
+  readFn,
+}) {
+  const R = RECEIPT_AUTH_ENFORCE_REASON;
+  try {
+    const flagDir = isAuthShadowNonEmptyString(ledgerPath)
+      ? dirname(ledgerPath)
+      : fallbackDir;
+    if (!isAuthShadowNonEmptyString(flagDir))
+      return { on: false, reason: R.NO_LEDGER_PATH };
+    if (typeof existsFn !== "function" || typeof readFn !== "function")
+      return { on: false, reason: R.READ_FAILED };
+    const read = readReceiptAuthEnforceFlagRaw({
+      flagPath: join(flagDir, RECEIPT_AUTH_ENFORCE_FLAG_FILENAME),
+      existsFn,
+      readFn,
+    });
+    if (!read.ok) return { on: false, reason: read.reason };
+    let parsed;
+    try {
+      parsed = JSON.parse(read.raw);
+    } catch {
+      return { on: false, reason: R.NOT_JSON };
+    }
+    const bad = classifyReceiptAuthEnforceFlagValue(parsed);
+    return bad ? { on: false, reason: bad } : { on: true, reason: R.ENABLED };
+  } catch {
+    return { on: false, reason: R.READ_FAILED };
+  }
+}
+
+// relay 쪽 소비 입구가 표지 판정 함수(`judgeFlag(ledgerPath) -> {on, reason}`)를 한 번
+// 결선하는 자리. 기본 = 빈 객체(미결선 = 꺼짐 · 소비 출력에 «켜짐/꺼짐» 줄도 없다 --
+// 옛 CLI 직접 실행은 병합 전과 바이트 동일). 그림자 결선(configureAuthShadowDefaults)
+// 과 독립이다.
+let receiptAuthEnforceDefaults = Object.freeze({});
+export function configureReceiptAuthEnforceDefaults(next = {}) {
+  const previous = receiptAuthEnforceDefaults;
+  receiptAuthEnforceDefaults = Object.freeze({ ...next });
+  return previous;
+}
+
+// 소비 1회의 표지 결정. 결선돼 있으면 «진위 차단 켜짐/꺼짐(사유 토큰)» 한 줄을 표준
+// 출력에 낸다(꺼진 채 조용히 지나가지 않게). 미결선이면 아무것도 내지 않는다.
+// 판정 함수가 던지거나 모양이 틀려도 꺼짐 + JUDGE_FAILED(소비를 바꾸지 않는다).
+// HYK-390-auth-enforce-1: checkRelayHandshake 가 «소비 1회마다» 맨 앞에서 부른다.
+function resolveAuthEnforce(dispatchLedgerPath, harnessDir) {
+  const judgeFlag = receiptAuthEnforceDefaults.judgeFlag;
+  if (typeof judgeFlag !== "function") return { wired: false, on: false };
+  let decision;
+  try {
+    decision = judgeFlag(
+      resolveDispatchLedgerPath(dispatchLedgerPath, harnessDir),
+    );
+  } catch {
+    decision = undefined;
+  }
+  const valid =
+    isAuthShadowPlainObject(decision) &&
+    typeof decision.on === "boolean" &&
+    isAuthShadowNonEmptyString(decision.reason);
+  const on = valid && decision.on === true;
+  const reason = valid
+    ? decision.reason
+    : RECEIPT_AUTH_ENFORCE_REASON.JUDGE_FAILED;
+  console.log(
+    `receipt-auth-enforce: 진위 차단 ${on ? "켜짐" : "꺼짐"}(${reason}) -- 표지 ${RECEIPT_AUTH_ENFORCE_FLAG_FILENAME}(HYK-390/HYK-392)`,
+  );
+  return { wired: true, on, reason };
+}
+
+// 표지가 켜졌을 때만: 그림자 판정이 거부 표에 있으면 `ok:false` + 사유 코드. 아니면
+// null(통과). 그림자 자체가 던졌다면(판정 불능) 조회 실패와 같은 «모른다»로 거부한다.
+// 부작용 0 -- 호출부(resolveDispatchAndG1Verdict)가 완료 부작용(원장 반납 · 소비
+// 영수증 · 봉투 보관) «앞»에서 이 값을 그대로 돌려준다.
+function judgeReceiptAuthEnforcement({ enforce, shadowResult }) {
+  if (enforce?.on !== true) return null;
+  const threw = shadowResult?.threw === true;
+  const code = threw
+    ? RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.LOOKUP_FAILED
+    : RECEIPT_AUTH_ENFORCE_REFUSAL_BY_VERDICT.get(shadowResult?.verdict);
+  if (code === undefined) return null;
+  const keys = shadowResult?.mismatchKeys ?? [];
+  const evidence = JSON.stringify(shadowResult?.evidence ?? {});
+  return {
+    ok: false,
+    state: code,
+    reason: `${code} (HYK-390/HYK-392 진위 차단 켜짐 ${enforce.reason}): 영수증 진위 판정 ${threw ? "불능(그림자 판정이 예외 -- «모른다»)" : shadowResult.verdict} · 불일치 키 [${keys.join(",")}] · 근거 ${evidence} -- 소비 거부(부작용 0: 원장 반납 · 소비 영수증 · 봉투 보관 없음)`,
+  };
+}
+// ---- 「진위 차단」 END --------------------------------------------------------
+
 function normalizeAuthShadowPath(p) {
   return resolve(String(p))
     .replace(/\\/g, "/")
@@ -3735,7 +3919,13 @@ export function runReceiptAuthenticityShadow({
     ? `${ledgerPath}${AUTH_SHADOW_LEDGER_SUFFIX}`
     : join(harnessDir, AUTH_SHADOW_FALLBACK_FILENAME);
   appendFileSync(recordPath, `${JSON.stringify(row)}\n`, "utf8");
-  return { recorded: true, verdict: row.verdict, recordPath };
+  return {
+    recorded: true,
+    verdict: row.verdict,
+    recordPath,
+    mismatchKeys: row.mismatch_keys,
+    evidence: row.evidence,
+  };
 }
 
 // 소비 경로의 «유일한» 호출 자리. 어떤 «동기» 예외가 나도(판정 함수 · 기록
@@ -3755,7 +3945,9 @@ function runAuthShadowSafely({
     const ledgerPath = dispatchRecordVerdict.skipped
       ? undefined
       : resolveDispatchLedgerPath(dispatchLedgerPath, harnessDir);
-    runReceiptAuthenticityShadow({
+    // HYK-390-auth-enforce-1: 판정 결과를 «돌려준다» -- 표지가 켜졌을 때만 호출부가
+    // 거부에 쓴다(꺼짐이면 아무도 이 값을 읽지 않는다 = 병합 전과 같음).
+    return runReceiptAuthenticityShadow({
       role,
       taskId,
       nowMs: ctx.now,
@@ -3770,7 +3962,9 @@ function runAuthShadowSafely({
       options: ctx.options,
     });
   } catch {
-    // 그림자는 소비를 바꾸지 않는다(차단 0).
+    // 그림자는 소비를 바꾸지 않는다(표지 꺼짐 = 차단 0). 켜짐이면 호출부가 이
+    // `threw` 를 «판정 불능 = 모른다» 로 읽어 거부한다.
+    return { recorded: false, threw: true };
   }
 }
 
@@ -3807,6 +4001,7 @@ function resolveDispatchAndG1Verdict({
   harnessDir,
   judgedRegion,
   authShadow,
+  authEnforce,
 }) {
   const dispatchRecordVerdict = resolveDispatchRecordExistence({
     role,
@@ -3817,9 +4012,11 @@ function resolveDispatchAndG1Verdict({
   });
   if (!dispatchRecordVerdict.ok) return dispatchRecordVerdict;
 
-  // HYK-390/HYK-392 그림자 판정: 387 존재 축 «뒤», G1 대조 «앞». 기록만 한다
-  // -- 반환값 · 사유 · 흐름을 바꾸지 않는다(차단 0, 위 구역 헤더 참조).
-  runAuthShadowSafely({
+  // HYK-390/HYK-392 그림자 판정: 387 존재 축 «뒤», G1 대조 «앞». 기록한다.
+  // 표지(receipt-auth-enforce.json)가 «꺼짐»이면(기본) 반환값 · 사유 · 흐름을 바꾸지
+  // 않는다(차단 0, 위 구역 헤더 참조). 표지가 «켜짐»일 때만 아래 한 갈래가 거부한다
+  // -- 완료 부작용(runCompletionSideEffects) «앞»이라 거부 때 부작용이 0 이다.
+  const shadowResult = runAuthShadowSafely({
     role,
     taskId,
     dispatchLedgerPath,
@@ -3827,6 +4024,11 @@ function resolveDispatchAndG1Verdict({
     dispatchRecordVerdict,
     authShadow,
   });
+  const enforceRefusal = judgeReceiptAuthEnforcement({
+    enforce: authEnforce,
+    shadowResult,
+  });
+  if (enforceRefusal) return enforceRefusal;
 
   // HYK-434: dispatchRecordVerdict와 같은 자리 원칙(§4 무회귀) -- 원장에
   // 이 라운드 배정 기록이 있다고 이미 확인된(ok:true) 뒤에만 G1 3줄을 그
@@ -4821,6 +5023,7 @@ export function checkRelayHandshake({
   orcaDispatchLookup,
   authShadowOptions,
 }) {
+  const authEnforce = resolveAuthEnforce(dispatchLedgerPath, harnessDir);
   const core = resolveHandshakeCore({ role, harnessDir, now, dispatchId });
   if (!core.ok) return core.verdict;
   const {
@@ -4914,6 +5117,7 @@ export function checkRelayHandshake({
     harnessDir,
     judgedRegion,
     authShadow: { now, orcaDispatchLookup, authShadowOptions },
+    authEnforce,
   });
   if (dispatchAndG1Verdict) return dispatchAndG1Verdict;
 
