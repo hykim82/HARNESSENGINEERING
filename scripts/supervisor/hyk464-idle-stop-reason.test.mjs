@@ -201,6 +201,10 @@ test("ⓑⓒ 열린 사유가 그 워크트리를 덮으면 SUSPECTED_ABANDONED 
       const stopReasonsPath = writeStopReasonsFixture(mainDir, [
         {
           id: "HYK-464-merge-wait-1",
+          // HYK-506: 표본 보강(kind · recheckBy · scope 만) -- 기한 안 유효 사유 = PARKED.
+          kind: "RULE_LIMIT",
+          recheckBy: "2026-08-04T22:00:00+09:00",
+          scope: "harness",
           openedAt: "2026-08-04T04:00:00+09:00",
           closedAt: null,
           worktrees: [abandonedPath],
@@ -273,6 +277,10 @@ test("반대 방향(2/4) 닫힌 사유 -- closedAt이 now보다 과거면 그 �
       const stopReasonsPath = writeStopReasonsFixture(mainDir, [
         {
           id: "HYK-464-already-closed-1",
+          // HYK-506: 표본 보강(kind · recheckBy · scope 만) -- 닫힘 때문에 열림 아님.
+          kind: "RULE_LIMIT",
+          recheckBy: "2026-08-04T22:00:00+09:00",
+          scope: "harness",
           openedAt: "2026-08-04T04:00:00+09:00",
           closedAt: "2026-08-04T04:30:00+09:00", // now보다 한참 과거.
           worktrees: [abandonedPath],
@@ -306,6 +314,10 @@ test("반대 방향(3/4) 다른 워크트리의 사유 -- 열려 있지만 방�
       const stopReasonsPath = writeStopReasonsFixture(mainDir, [
         {
           id: "HYK-464-wrong-worktree-1",
+          // HYK-506: 표본 보강(kind · recheckBy · scope 만) -- 유효 사유지만 다른 워크트리.
+          kind: "RULE_LIMIT",
+          recheckBy: "2026-08-04T22:00:00+09:00",
+          scope: "harness",
           openedAt: "2026-08-04T04:00:00+09:00",
           closedAt: null,
           worktrees: [finePath],
@@ -343,6 +355,10 @@ test("반대 방향(4/4) 미래 openedAt -- openedAt이 now보다 미래면 그 
       const stopReasonsPath = writeStopReasonsFixture(mainDir, [
         {
           id: "HYK-464-future-open-1",
+          // HYK-506: 표본 보강(kind · recheckBy · scope 만) -- 미래 openedAt 때문에 열림 아님.
+          kind: "RULE_LIMIT",
+          recheckBy: new Date(now + 5 * 60 * 60 * 1000).toISOString(),
+          scope: "harness",
           // now보다 1시간 뒤 -- §2ⓑ 원문 "열린 사유 = openedAt <= now"에
           // 따라 아직 열리지 않았다.
           openedAt: new Date(now + 60 * 60 * 1000).toISOString(),
@@ -379,6 +395,10 @@ test('"*" 와일드카드 -- worktrees가 "*"이면 어느 워크트리든 덮�
       const stopReasonsPath = writeStopReasonsFixture(mainDir, [
         {
           id: "HYK-464-wildcard-1",
+          // HYK-506: 표본 보강(kind · recheckBy · scope 만) -- 기한 안 유효 사유 = PARKED.
+          kind: "RULE_LIMIT",
+          recheckBy: "2026-08-04T22:00:00+09:00",
+          scope: "harness",
           openedAt: "2026-08-04T04:00:00+09:00",
           closedAt: null,
           worktrees: "*",

@@ -132,6 +132,14 @@ import {
   SEAT_LIVENESS_VERDICT,
 } from "./seat-liveness-core.mjs";
 import { judgeSeatIdle, SEAT_IDLE_VERDICT } from "./seat-idle-core.mjs";
+// HYK-506-reason-expiry-1: 좌석 유휴 축의 «열린 사유» 판정이 HYK-395 사유 형식
+// (kind · recheckBy · 종류별 상한)을 따르도록 같은 판정 함수와 같은 설정 읽기를
+// 그대로 쓴다(규칙 재구현 0).
+import { classifyReason, REASON_BUCKET } from "./idle-overstop-core.mjs";
+import {
+  loadIdleOverstopConfig,
+  defaultIdleOverstopConfigPath,
+} from "./idle-overstop-wire.mjs";
 import {
   judgeDispatchStart,
   DISPATCH_START_VERDICT,
@@ -1693,13 +1701,45 @@ function loadStopReasonsFile(stopReasonsPath, opts) {
   }
 }
 
-// 열린 사유 = openedAt <= now 이고 closedAt 없음/미래(coder-task.md §2ⓑ
+// 옛 규칙(HYK-464) = openedAt <= now 이고 closedAt 없음/미래(coder-task.md §2ⓑ
 // 원문). isValidStopReasonEntry가 이미 openedAt/closedAt의 파싱 가능성을
-// 보장했으므로 여기서는 재검증하지 않는다.
-function isReasonOpen(reason, now) {
+// 보장했으므로 여기서는 재검증하지 않는다. HYK-506 이후에는 종류별 상한(caps)을
+// 못 읽었을 때만 이 규칙으로 돈다(= 지금 동작 · 로그에 사유 토큰 1개).
+function isReasonOpenByClosedAt(reason, now) {
   if (Date.parse(reason.openedAt) > now) return false;
   if (reason.closedAt === undefined || reason.closedAt === null) return true;
   return Date.parse(reason.closedAt) > now;
+}
+
+// HYK-506-reason-expiry-1: caps(종류별 기한 상한, ms)가 있으면 HYK-395 의
+// classifyReason 판정을 «그대로» 따른다 -- VALID 만 열림(EXPIRED · LEGACY ·
+// BAD_KIND · BAD_TIME · SCOPE_OTHER · CAP_EXCEEDED · CLOSED · NOT_YET_OPEN 은
+// 열림 아님). caps 가 null 이면(설정을 못 읽음) 옛 규칙.
+function isReasonOpen(reason, now, caps) {
+  if (caps === null || caps === undefined) {
+    return isReasonOpenByClosedAt(reason, now);
+  }
+  return classifyReason(reason, now, caps) === REASON_BUCKET.VALID;
+}
+
+// HYK-395 결선(idle-overstop-wire.mjs)이 읽는 «같은 설정»에서 caps 를 얻는다.
+// 못 읽으면 {caps:null, token} -- 조용히 바꾸지 않도록 호출부가 토큰을 결과에 싣는다.
+// opts.idleOverstopConfigPath / opts.idleOverstopReadFn 은 시험 주입 전용(없으면
+// 저장소 안 기본 설정 파일 · 실 fs). 이 판정에 새 CLI 인자는 없다.
+function resolveStopReasonCaps(opts) {
+  const configPath =
+    typeof opts.idleOverstopConfigPath === "string" &&
+    opts.idleOverstopConfigPath.length > 0
+      ? opts.idleOverstopConfigPath
+      : defaultIdleOverstopConfigPath();
+  const loaded = loadIdleOverstopConfig({
+    configPath,
+    ...(typeof opts.idleOverstopReadFn === "function"
+      ? { readFn: opts.idleOverstopReadFn }
+      : {}),
+  });
+  if (!loaded.ok) return { caps: null, token: loaded.token };
+  return { caps: loaded.config.recheckCapMs, token: null };
 }
 
 // 매핑 = 경로 정규화(대소문자·구분자) 뒤 일치 또는 "*"(coder-task.md
@@ -1836,10 +1876,26 @@ function loadOpenStopReasonsForScan(opts, now) {
     };
   }
   const stopReasonsResult = loadStopReasonsFile(stopReasonsPath, opts);
+  // HYK-506-reason-expiry-1: 사유가 «있을 때만» 설정(caps)을 읽는다 -- 사유 0 회차는
+  // 설정 파일을 건드리지 않고 로그 줄도 그대로다.
+  const needCaps = stopReasonsResult.ok && stopReasonsResult.reasons.length > 0;
+  const capsResult = needCaps
+    ? resolveStopReasonCaps(opts)
+    : { caps: null, token: null };
   const openReasons = stopReasonsResult.ok
-    ? stopReasonsResult.reasons.filter((r) => isReasonOpen(r, now))
+    ? stopReasonsResult.reasons.filter((r) =>
+        isReasonOpen(r, now, capsResult.caps),
+      )
     : [];
-  return { stopReasonsResult, openReasons };
+  return { stopReasonsResult, openReasons, capsToken: capsResult.token };
+}
+
+// 정지 사유 파일 상세(로그 줄 idle_stop_reasons_detail 로 간다): 파일을 못 읽었으면
+// 그 이유(HYK-464) · 읽었지만 caps 설정을 못 읽어 옛 규칙으로 돌았으면 사유 토큰 1개
+// (HYK-506 -- 조용히 바꾸지 않는다) · 그 밖은 null.
+function resolveIdleStopReasonsDetail(stopReasonsResult, capsToken) {
+  if (!stopReasonsResult.ok) return stopReasonsResult.reason;
+  return capsToken === null ? null : `REASON_CAPS_UNREADABLE:${capsToken}`;
 }
 
 export function judgeSeatIdleAcrossWorktrees({ repoRoot, now }, opts = {}) {
@@ -1853,10 +1909,8 @@ export function judgeSeatIdleAcrossWorktrees({ repoRoot, now }, opts = {}) {
       worstCount: 1,
     };
   }
-  const { stopReasonsResult, openReasons } = loadOpenStopReasonsForScan(
-    opts,
-    now,
-  );
+  const { stopReasonsResult, openReasons, capsToken } =
+    loadOpenStopReasonsForScan(opts, now);
   const worktrees = list.worktrees.map((wt) =>
     judgeSeatIdleForWorktree(wt, now, opts, openReasons),
   );
@@ -1903,7 +1957,10 @@ export function judgeSeatIdleAcrossWorktrees({ repoRoot, now }, opts = {}) {
     worstWorktreePaths,
     ...parkedFields,
     stopReasonsStatus,
-    stopReasonsDetail: stopReasonsResult.ok ? null : stopReasonsResult.reason,
+    stopReasonsDetail: resolveIdleStopReasonsDetail(
+      stopReasonsResult,
+      capsToken,
+    ),
   };
 }
 
