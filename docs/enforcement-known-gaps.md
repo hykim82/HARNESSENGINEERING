@@ -1101,7 +1101,7 @@ taskPath가 가리키는 실제 이슈의 진짜 원장(존재한다면 streak�
 
 **못 막는 것 · 못 잰 것(전부 알려진 구멍)**:
 
-1. **18곳 중 `dispatch-worker.ps1:604`(좌석 증명 게이트 · ⭐판정)와 `:640`(승인창 검사기)은 이 라운드에서 적용 가능하게 만들지 못했다.** 둘은 `Invoke-SeatProofGate` 함수 본문 안이고 그 본문 전체를 `seat-proof-wrapper-canonical.json` 의 SHA-256 지문이 고정한다 — 합성 사본에 `:604` 만 바꿔 넣고 `seat-proof-wrapper-shape.mjs` 를 돌리면 `WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH` 로 **모든 배달이 거부**된다(실측). 지문 갱신은 이 라운드 변경 허용 밖이라 두 단위를 `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md` 에 «적용 보류» 로 두었다 — **지문 갱신 라운드 전까지 좌석 증명 게이트의 판정 코드는 여전히 작업자 판본이다.**
+1. **18곳 중 `dispatch-worker.ps1:604`(좌석 증명 게이트 · ⭐판정)와 `:640`(승인창 검사기)은 이 라운드에서 적용 가능하게 만들지 못했다.** 둘은 좌석 증명 래퍼 함수(`Invoke-Seat…Gate`) 본문 안이고 그 본문 전체를 `seat-proof-wrapper-canonical.json` 의 SHA-256 지문이 고정한다 — 합성 사본에 `:604` 만 바꿔 넣고 `seat-proof-wrapper-shape.mjs` 를 돌리면 `WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH` 로 **모든 배달이 거부**된다(실측). 지문 갱신은 이 라운드 변경 허용 밖이라 두 단위를 `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md` 에 «적용 보류» 로 두었다 — **지문 갱신 라운드 전까지 좌석 증명 게이트의 판정 코드는 여전히 작업자 판본이다.**
 2. **본체 클론도 같은 Windows 계정이 쓸 수 있다.** 작업자가 본체 클론의 판정 파일을 고칠 수 있다 — 벽이 아니라 «일부러 해야 하고(본체 porcelain 가드에 걸림 · 커밋하면 HEAD ≠ origin master 가드에 걸림) 흔적이 남는» 수준이다.
 3. **가드가 «기록만» 인 동안은 본체가 뒤처지거나 더러워도 배달이 나간다**(드러날 뿐: 사유 줄 + 받는함 한 줄). 막기는 표지가 «JSON 객체 ∧ `enabled` 정확히 `true`» 일 때만 켜지고, 그 표지는 **ORCH 도 쓸 수 있는 파일**이다(앵커 아님).
 4. **가드는 «본체 = origin master» 까지만 보증한다** — origin master 자체가 옳은지는 검토 · 병합 축의 몫이다. 원격 확인 불가(`ls-remote` 실패 · 시간 초과)는 로컬 `origin/master` ref 로 대체하지 않는다(아무도 갱신하지 않아 낡았다) — 기록만이면 사유 줄 후 진행 · 막기면 거부.

@@ -906,7 +906,7 @@
       "uncertain_exit": null,
       "owner": "ORCH",
       "claude_only": false,
-      "self_registration_note": "HYK-507-judge-root-1 self-registration (OBSERVER convention, same as idle-overstop-watch above). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patches go live only after merge + the ORCH applies them with control-room-patch-apply.mjs (stage 1 first). Two of the 18 sites (dispatch-worker.ps1:604 and :640) sit inside the fingerprinted Invoke-SeatProofGate body and are on HOLD until the canonical fingerprint is refreshed in a separate round. The main clone is writable by the same account, the marker file is writable by the ORCH, and in RECORD mode a behind or dirty main clone does not stop a delivery. See docs/enforcement-known-gaps.md gap#108."
+      "self_registration_note": "HYK-507-judge-root-1 self-registration (OBSERVER convention, same as idle-overstop-watch above). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patches go live only after merge + the ORCH applies them with control-room-patch-apply.mjs (stage 1 first). Two of the 18 sites (dispatch-worker.ps1:604 and :640) sit inside the fingerprinted seat-proof wrapper function body and are on HOLD until the canonical fingerprint is refreshed in a separate round. The main clone is writable by the same account, the marker file is writable by the ORCH, and in RECORD mode a behind or dirty main clone does not stop a delivery. See docs/enforcement-known-gaps.md gap#108."
     }
   ]
 }

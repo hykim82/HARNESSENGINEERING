@@ -24,6 +24,7 @@ mode: insert_after
 @@ANCHOR@@
 $OUT = $LogPath
 @@CONTENT@@
+
 # HYK-507 (책임자 판정 상신1622 답 · 2026-12-01): 판정 코드는 «배달받는 작업자 워크트리 판본» 이 아니라 «판정 자리 = 본체 클론 master 판본» 에서 부른다. 판정 자리 = 이 변수 하나.
 $JudgeRoot = 'C:\Users\Administrator\Documents\HARNESSENGINEERING'
 @@END@@

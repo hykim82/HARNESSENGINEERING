@@ -80,7 +80,7 @@
 | `…-orca-worker-seat-…-stage1-applied.ps1.txt`                              | 도구 출력(1단계)                                                                                   | `4bca440f86a3c8a5dffd6c710853b55fddbaf3af743c86933983c07de9a406cd` |
 | `…-orca-worker-seat-…-applied.ps1.txt`                                     | 도구 출력(1+2단계)                                                                                 | `b009f9eab4778f61e50455fde8e75765adb027b472008ce2fc23c235b46a76fc` |
 | `…-memory-gate-…-before.ps1.txt`                                           | 원본 바이트 동일(LF)                                                                               | `3611201b8176d621681068b8bd97cb3c0796fa40cc98ab8cc88a2aa3fc9cc48c` |
-| `…-memory-gate-…-applied.ps1.txt`                                          | 도구 출력(2단계)                                                                                   | `1a0d45d65a526bcf52197b8e8cd919ffa0f21c6af7dfcb142ab191107d19d5db` |
+| `…-memory-gate-…-applied.ps1.txt`                                          | 도구 출력(2단계)                                                                                   | `c4cd71f42f7f65a465bee5fb6f9f11a7d28eb841d4ba6b2e727214bbc4a21213` |
 
 ⚠️`.gitattributes` 는 이 라운드의 변경 허용 밖이라 건드리지 않았다. dispatch-worker 원본은 CRLF 라서 **고정 사본은 저장소 규칙(`* text=auto eol=lf`)대로 LF 로 저장**된다. 앵커가 CRLF 원본에도 맞는지는 시험이 CRLF 변환본으로 적용해 확인한다. 라이브 적용 때 ORCH 는 **원본 sha256 `68e4626c…b602edb` 와 현재 라이브 sha256 의 일치**를 먼저 본다(다르면 누가 고친 것 · 멈춘다).
 
@@ -93,7 +93,7 @@
 - **본체 클론도 같은 계정이라 쓸 수 있다**: 작업자가 본체 클론을 고칠 수 있다 — 벽이 아니라 «일부러 해야 하고(본체 porcelain 가드에 걸림 · 커밋하면 HEAD ≠ origin master 가드에 걸림) 흔적이 남는» 수준이다.
 - **가드가 기록만인 동안은 본체가 뒤처지거나 더러워도 배달이 나간다**(드러날 뿐 — 사유 줄 + 받는함 한 줄). 막기는 표지가 켜질 때만이다.
 - **표지는 ORCH 도 쓸 수 있는 파일이다**: 표지로 막기를 끄고 켤 수 있는 주체가 판정 코드를 고치는 주체와 겹칠 수 있다(앵커 아님 · 관측).
-- **18곳 중 2곳(:604 · :640)은 이 라운드에서 적용 가능하게 하지 못했다**: `Invoke-SeatProofGate` 본문 지문(`seat-proof-wrapper-canonical.json`)이 그 줄을 고정한다 → `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md`. 지문 갱신 라운드 전까지 **좌석 증명 게이트는 여전히 작업자 판본이 판정한다**.
+- **18곳 중 2곳(:604 · :640)은 이 라운드에서 적용 가능하게 하지 못했다**: 좌석 증명 래퍼 함수(`Invoke-Seat…Gate`) 본문 지문(`seat-proof-wrapper-canonical.json`)이 그 줄을 고정한다 → `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md`. 지문 갱신 라운드 전까지 **좌석 증명 게이트는 여전히 작업자 판본이 판정한다**.
 - **판정 자리 파일 부재 = 거부로 통일하면서 의미가 바뀌는 곳 3개**: 런처 `:175`(best-effort 였음) · 런처 `:150`(옛 워크트리 = 규칙만 싣고 기동이었음) · 메모리 게이트 `:267`(fail-open 이었음). 각 문서 «의미가 바뀌는 곳» 에 있다 — 마지막은 책임자 확인 칸.
 - 가드는 «본체 = origin master» 까지만 보증한다 — origin master 자체가 옳은지는 검토 · 병합 축의 몫이다. Linux CI 의 pwsh 에서의 동작은 못 쟀다(시험은 pwsh 가 없으면 이유를 적고 건너뛴다 — 정적 단언은 항상 돈다).
 - 가드 CLI 자체가 예외로 죽으면(종료 3) 배달기는 거부한다(fail-closed) — 기록만 기본이라는 약속과 어긋나는 유일한 칸이며, I/O 는 전부 개별 try 로 감싸 «정해진 입력값» 으로 접기 때문에 그 길은 닫혀 있다고 믿지만 **못 잰 길이 남아 있을 수 있다**.

@@ -76,7 +76,7 @@ const SHA_PIN = {
   seatApplied:
     "b009f9eab4778f61e50455fde8e75765adb027b472008ce2fc23c235b46a76fc",
   mgBefore: "3611201b8176d621681068b8bd97cb3c0796fa40cc98ab8cc88a2aa3fc9cc48c",
-  mgApplied: "1a0d45d65a526bcf52197b8e8cd919ffa0f21c6af7dfcb142ab191107d19d5db",
+  mgApplied: "c4cd71f42f7f65a465bee5fb6f9f11a7d28eb841d4ba6b2e727214bbc4a21213",
 };
 // 라이브 원본(CRLF 배달기)의 sha -- 문서가 말하는 값. 고정 사본은 LF 정규화본이라 다르다(.gitattributes 무접촉).
 const LIVE_DW_SHA =
@@ -397,7 +397,27 @@ test('18곳 전부 `Join-Path $Worktree "scripts…` 판정 경로 0 — 보류 
   );
 });
 
-test("도우미 호출 수: 배달기 완전 적용 사본에 Get-JudgeCli 호출 = 판정 사이트 13 + 가드 CLI 1 = 14 (정의 1)", () => {
+test("삽입 모양: 삽입한 주석 줄이 앞 줄 끝에 붙지 않는다(줄 앞 공백뿐) · 삽입 블록 표지는 시작/끝이 짝", () => {
+  const c = chain();
+  for (const [name, text] of Object.entries(c)) {
+    assert.ok(
+      !/\S# (>>>|<<<|HYK-507)/.test(text),
+      `${name}: 삽입 주석이 앞 줄 끝에 붙었다`,
+    );
+  }
+  for (const text of [c.dwS1, c.seatS1]) {
+    assert.equal(
+      (text.match(/# >>> HYK-507 judge-root \(stage1\) begin/g) ?? []).length,
+      1,
+    );
+    assert.equal(
+      (text.match(/# <<< HYK-507 judge-root \(stage1\) end/g) ?? []).length,
+      1,
+    );
+  }
+});
+
+test("도우미 호출 수:배달기 완전 적용 사본에 Get-JudgeCli 호출 = 판정 사이트 13 + 가드 CLI 1 = 14 (정의 1)", () => {
   const c = chain();
   const calls = (c.dwFull18.match(/Get-JudgeCli\s+['"]scripts\//g) ?? [])
     .length;

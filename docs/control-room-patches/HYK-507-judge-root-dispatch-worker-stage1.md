@@ -108,7 +108,7 @@ $seatBindCliPath = Get-JudgeCli "scripts/relay/seat-role-bind-cli.mjs"
 
 ## 3. 보류 단위가 왜 따로 있나 (한 줄)
 
-`:604` 는 `Invoke-SeatProofGate` 함수 **본문 안**이고, 그 본문 전체를 `seat-proof-wrapper-canonical.json` 의 SHA-256 지문이 고정한다(`seat-proof-wrapper-shape.mjs`). 이 줄을 바꾸면 `WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH` 로 모든 배달이 거부된다(이 라운드가 합성 사본으로 실측). 지문 갱신은 이 라운드의 범위 밖이라 `:604` 와 `:640` 은 `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md` 에 «적용 보류» 로 있다.
+`:604` 는 좌석 증명 래퍼 함수(`Invoke-Seat…Gate`) **본문 안**이고, 그 본문 전체를 `seat-proof-wrapper-canonical.json` 의 SHA-256 지문이 고정한다(`seat-proof-wrapper-shape.mjs`). 이 줄을 바꾸면 `WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH` 로 모든 배달이 거부된다(이 라운드가 합성 사본으로 실측). 지문 갱신은 이 라운드의 범위 밖이라 `:604` 와 `:640` 은 `HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md` 에 «적용 보류» 로 있다.
 
 ## 4. 순서 · 되돌리기
 
