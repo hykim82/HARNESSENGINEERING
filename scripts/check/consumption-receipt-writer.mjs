@@ -97,6 +97,7 @@ export function writeConsumptionReceipt({
   binding,
   effects,
   verdictLineCount,
+  caller,
   readdirFn = readdirSync,
   mkdirFn = mkdirSync,
   writeFileFn = writeFileSync,
@@ -135,7 +136,13 @@ export function writeConsumptionReceipt({
       };
     }
     const destPath = join(receiptDir, fileName);
-    const receipt = { binding, effects, verdictLineCount };
+    // HYK-268-caller-shadow-2: `caller`(소비 호출자 기록)는 binding 의 «형제 칸»으로
+    // 그대로 통과만 한다 -- 이 모듈은 값을 만들지도 해석하지도 않는다. 값이 없으면
+    // (undefined) 키 자체가 없어 영수증은 이전과 같은 모양이다.
+    const receipt =
+      caller === undefined
+        ? { binding, effects, verdictLineCount }
+        : { binding, caller, effects, verdictLineCount };
     writeFileFn(destPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
     return {
       ok: true,
@@ -191,6 +198,7 @@ if (
     binding: payload.binding,
     effects: payload.effects,
     verdictLineCount: payload.verdictLineCount,
+    caller: payload.caller,
   });
   if (outcome.ok) {
     console.log(outcome.reason);
