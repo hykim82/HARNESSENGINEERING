@@ -34,7 +34,22 @@
 // 찍힌다. 표지가 정확히 켜지면 CODER · REVIEW 소비에서 위조 줄 · 조회 실패 · 포인터
 // 불일치 · 포인터 부재가 거부된다(코어 쪽 갈래). ⛔이 입구는 표지를 만들거나 지우지
 // 않는다(켜기 = 한용 명시 예 뒤).
+//
+// HYK-390-auth-enforce-2 (책임자 판정 0842 §5 A · 상신 0840 가): ★표지 신뢰 뿌리 = 이 입구를
+// 부르는 쪽(ORCH)이 명시 인자로 넘긴 «신뢰 배달 원장 경로» 하나다.
+//   node scripts/relay/relay-consume.mjs <역할> <harnessDir> --trusted-dispatch-ledger <절대경로>
+// 표지 자리 = 그 경로의 폴더 «만» · 진위 판정의 기준 원장 = 그 경로. 워커가 쓸 수 있는
+// 포인터 파일은 «대조 대상» 일 뿐 -- 값이 신뢰 경로와 다르면 포인터 불일치 · 없으면 포인터
+// 부재(HYK-392)로 켜졌을 때 거부된다. 인자가 없으면 꺼짐 + «꺼짐(NO_TRUSTED_PATH)» 한 줄
+// (조용히 지나가지 않는다 · 이때 포인터 폴더의 표지는 켜져 있어도 읽지 않는다).
+// 인자 방식을 고른 근거 한 줄: 환경 값은 자식 프로세스로 조용히 상속되고 `DISPATCH_RECEIPT_PATH`
+// 는 HYK-387 2R 에서 격리 시험 오염 때문에 원장 경로 fallback 에서 뺀 전례가 있다 -- 인자는
+// 그 소비 명령줄에만 보이고 상속되지 않는다.
+// ⛔등호형(`--x=path`) · 값 빠짐 · 상대 경로 · 알 수 없는 인자 · 중복 인자는 «조용히 무시하지
+// 않고» 사용법 오류로 끝낸다(소비 0 · 종료 코드 1 -- 관제실 relay-watch 가 등호형 인자를
+// 조용히 무시해 세 번 사고 난 전례).
 import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import {
   AUTH_SHADOW_DEFAULT_TIMEOUT_MS,
   configureAuthShadowDefaults,
@@ -61,30 +76,73 @@ export function wireAuthShadowLookup({ spawnSyncFn } = {}) {
 }
 
 // 진위 차단 표지 판정을 코어에 결선한다. 반환 = 이전 기본값(시험이 되돌리는 용).
-// `existsFn` · `readFn` · `fallbackDir` 은 시험(합성 폴더)의 주입 자리다 -- 운영 호출은
-// 인자 없이 부른다(실 fs · 대체 폴더 없음). `fallbackDir` = 원장 경로가 «없는» 소비
-// (= 포인터 부재 · HYK-392)에서 표지를 찾을 폴더. 운영에는 아직 넣지 않았다 -- 그
-// 신뢰 폴더를 어디로 둘지는 켜기 판정(한용 예)과 함께 정한다(결과 파일 «열린 문제»).
+// `existsFn` · `readFn` 은 시험(합성 폴더)의 주입 자리다 -- 운영 호출은 실 fs 를 쓴다.
+// `trustedLedgerPath` = 호출자가 명시 인자로 넘긴 «신뢰 배달 원장 경로»(표지 자리 · 기준
+// 원장의 «유일한» 출처). 없으면 코어가 꺼짐 + NO_TRUSTED_PATH 한 줄을 낸다. 대체 폴더 ·
+// 포인터에서 유도하는 주입 자리는 없다(HYK-390-auth-enforce-2 에서 `fallbackDir` 삭제).
 export function wireReceiptAuthEnforce({
   existsFn = existsSync,
   readFn = readFileSync,
-  fallbackDir,
+  trustedLedgerPath,
 } = {}) {
   return configureReceiptAuthEnforceDefaults({
-    judgeFlag: (ledgerPath) =>
+    trustedLedgerPath,
+    judgeFlag: (path) =>
       judgeReceiptAuthEnforceFlag({
-        ledgerPath,
-        fallbackDir,
+        trustedLedgerPath: path,
         existsFn,
         readFn,
       }),
   });
 }
 
-// 결선 + 옛 CLI 와 같은 소비. 끝에서 process.exit 를 부른다(옛 CLI 와 같다).
-export function runRelayConsume() {
+export const TRUSTED_LEDGER_FLAG = "--trusted-dispatch-ledger";
+const CONSUME_USAGE = `usage: node scripts/relay/relay-consume.mjs <role> <harnessDir> [${TRUSTED_LEDGER_FLAG} <absolute-ledger-path>]`;
+
+// 명시 인자 해석. 반환 = {ok:true, trustedLedgerPath?} | {ok:false, reason}. 던지지 않는다.
+// 자리: 역할 · harnessDir «뒤» 에만(옛 CLI 가 argv[2] · argv[3] 을 그대로 읽는다 -- 옛 CLI 본문
+// 무변). 인자가 하나도 없으면 옛 CLI 의 사용법 오류에 맡긴다(통과).
+export function parseRelayConsumeArgs(argv) {
+  const args = argv.slice(2);
+  if (args.length === 0) return { ok: true };
+  const [role, harnessDir, ...rest] = args;
+  if (role.startsWith("--") || (harnessDir ?? "").startsWith("--")) {
+    return {
+      ok: false,
+      reason: `인자 자리 오류 -- '${TRUSTED_LEDGER_FLAG}' 는 <role> <harnessDir> 뒤에만 온다`,
+    };
+  }
+  if (rest.length === 0) return { ok: true };
+  if (rest[0] !== TRUSTED_LEDGER_FLAG) {
+    return { ok: false, reason: `알 수 없는 인자 '${rest[0]}'` };
+  }
+  if (rest.length === 1 || rest[1].length === 0 || rest[1].startsWith("--")) {
+    return { ok: false, reason: `${TRUSTED_LEDGER_FLAG} 의 값이 빠졌다` };
+  }
+  if (rest.length > 2) {
+    return { ok: false, reason: `알 수 없는 인자 또는 중복 인자 '${rest[2]}'` };
+  }
+  if (!isAbsolute(rest[1])) {
+    return {
+      ok: false,
+      reason: `${TRUSTED_LEDGER_FLAG} 의 값은 절대 경로여야 한다('${rest[1]}')`,
+    };
+  }
+  return { ok: true, trustedLedgerPath: rest[1] };
+}
+
+// 결선 + 옛 CLI 와 같은 소비. 끝에서 옛 CLI 가 종료한다. 인자 오류는 소비 «전에» 끝낸다.
+export function runRelayConsume(argv = process.argv) {
+  const parsed = parseRelayConsumeArgs(argv);
+  if (!parsed.ok) {
+    console.error(
+      `${CONSUME_USAGE}\nrelay-consume: ${parsed.reason} -- 소비 0(사용법 오류)`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   wireAuthShadowLookup();
-  wireReceiptAuthEnforce();
+  wireReceiptAuthEnforce({ trustedLedgerPath: parsed.trustedLedgerPath });
   runRelayHandshakeCli();
 }
 

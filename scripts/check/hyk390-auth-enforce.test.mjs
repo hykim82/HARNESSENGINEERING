@@ -200,27 +200,35 @@ function captureLogs(fn) {
   }
 }
 // 소비 입구(relay-consume.mjs 의 wireReceiptAuthEnforce)와 «같은 결선» -- scripts/check 는
-// scripts/relay 를 import 할 수 없어(eslint 경계) 같은 꼴(실 fs 를 읽는 판정 함수 주입)을
-// 여기서 직접 한다. 입구 자체는 아래 «CLI» 칸(자식 프로세스 · 실 입구)과
-// relay-consume.test.mjs 의 결선 칸이 구동한다.
-function wireEnforce(fallbackDir) {
+// scripts/relay 를 import 할 수 없어(eslint 경계) 같은 꼴(실 fs 를 읽는 판정 함수 + 호출자가
+// 명시한 신뢰 원장 경로 주입)을 여기서 직접 한다. 입구 자체는 아래 «CLI» 칸(자식 프로세스 ·
+// 실 입구)과 relay-consume.test.mjs 의 결선 칸(입구 wire 함수 직접 호출)이 구동한다.
+// `spy` = 판정 함수가 불렸는지 세는 자리(신뢰 경로가 없으면 표지 읽기가 0 임을 보이는 용).
+function wireEnforce(trustedLedgerPath, spy) {
   return hs.configureReceiptAuthEnforceDefaults({
-    judgeFlag: (ledgerPath) =>
-      hs.judgeReceiptAuthEnforceFlag({
-        ledgerPath,
-        fallbackDir,
+    trustedLedgerPath,
+    judgeFlag: (path) => {
+      if (spy) spy.calls.push(path);
+      return hs.judgeReceiptAuthEnforceFlag({
+        trustedLedgerPath: path,
         existsFn: existsSync,
         readFn: readFileSync,
-      }),
+      });
+    },
   });
 }
 // 표지를 결선한 채(= 소비 입구가 하는 일) 프로덕션 진입점 checkRelayHandshake 를 구동한다.
+// `trustedLedger` = ORCH 가 명시 인자로 넘기는 신뢰 원장 경로(기본 = 합성 ctrl 원장 · 없음은
+// `trustedLedger: undefined`). `explicitLedger` = 코어에 직접 넘기는 dispatchLedgerPath
+// (운영 CLI 는 이 키를 안 넘긴다 -- 기본은 «넘김» 이라 옛 칸 모양 유지 · CLI 모양은 undefined).
 function consume(w, opts = {}) {
-  const { role = "coder", wire = true, fallbackDir, ...rest } = opts;
+  const { role = "coder", wire = true, spy, ...rest } = opts;
   const explicit =
     "explicitLedger" in opts ? opts.explicitLedger : w.ledgerPath;
+  const trusted = "trustedLedger" in opts ? opts.trustedLedger : w.ledgerPath;
   delete rest.explicitLedger;
-  const previous = wire ? wireEnforce(fallbackDir) : undefined;
+  delete rest.trustedLedger;
+  const previous = wire ? wireEnforce(trusted, spy) : undefined;
   try {
     return captureLogs(() =>
       hs.checkRelayHandshake({
@@ -262,7 +270,7 @@ function judgeFlagWith(setup, extra = {}) {
   const dir = mkdtempSync(join(SCRATCH_ROOT, "flag-"));
   setup(join(dir, FLAG_NAME), dir);
   return hs.judgeReceiptAuthEnforceFlag({
-    ledgerPath: join(dir, "receipts.jsonl"),
+    trustedLedgerPath: join(dir, "receipts.jsonl"),
     existsFn: existsSync,
     readFn: readFileSync,
     ...extra,
@@ -349,39 +357,52 @@ for (const [name, setup, expected] of [
   });
 }
 
-test("(ⓑ 표지-원장 경로 없음) 원장 경로도 대체 폴더도 없으면 꺼짐 · NO_LEDGER_PATH (던지지 않는다)", () => {
-  assert.deepEqual(
-    hs.judgeReceiptAuthEnforceFlag({
-      ledgerPath: undefined,
-      existsFn: () => true,
-      readFn: () => FLAG_ON,
-    }),
-    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH" },
-  );
+test("(ⓑ 표지-신뢰 경로 없음) 신뢰 원장 경로가 없으면(undefined · 빈 문자열 · 문자열 아님) 꺼짐 · NO_TRUSTED_PATH (던지지 않는다 · 표지를 읽지도 않는다)", () => {
+  for (const trustedLedgerPath of [undefined, "", null, 5]) {
+    assert.deepEqual(
+      hs.judgeReceiptAuthEnforceFlag({
+        trustedLedgerPath,
+        existsFn: () => {
+          throw new Error("신뢰 경로가 없으면 존재 확인도 하지 않는다");
+        },
+        readFn: () => FLAG_ON,
+      }),
+      { on: false, reason: "RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH" },
+    );
+  }
 });
 
-test("(ⓑ 표지-대체 폴더) 원장 경로가 없을 때만 주입된 대체 폴더의 표지를 본다 · 원장 경로가 있으면 대체 폴더는 무시", () => {
+test("(ⓑ 표지-신뢰 경로의 폴더만) 표지는 신뢰 원장 경로의 폴더에서만 읽힌다 -- 다른 폴더의 켜짐 표지 · 모르는 주입 키(옛 fallbackDir 꼴)는 효과 0", () => {
   const withFlag = mkdtempSync(join(SCRATCH_ROOT, "fb-on-"));
   writeFileSync(join(withFlag, FLAG_NAME), FLAG_ON, "utf8");
   const without = mkdtempSync(join(SCRATCH_ROOT, "fb-off-"));
   assert.deepEqual(
     hs.judgeReceiptAuthEnforceFlag({
-      ledgerPath: undefined,
+      trustedLedgerPath: undefined,
       fallbackDir: withFlag,
       existsFn: existsSync,
       readFn: readFileSync,
     }),
-    { on: true, reason: "RECEIPT_AUTH_ENFORCE_ENABLED" },
+    { on: false, reason: "RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH" },
+    "옛 대체 폴더 주입 키는 존재하지 않는다(켜짐 표지가 있어도 무시)",
   );
   assert.deepEqual(
     hs.judgeReceiptAuthEnforceFlag({
-      ledgerPath: join(without, "receipts.jsonl"),
+      trustedLedgerPath: join(without, "receipts.jsonl"),
       fallbackDir: withFlag,
       existsFn: existsSync,
       readFn: readFileSync,
     }),
     { on: false, reason: "RECEIPT_AUTH_ENFORCE_ABSENT" },
-    "원장 경로가 있으면 그 폴더만 본다(대체 폴더의 켜짐 표지는 무시)",
+    "신뢰 경로의 폴더만 본다",
+  );
+  assert.deepEqual(
+    hs.judgeReceiptAuthEnforceFlag({
+      trustedLedgerPath: join(withFlag, "receipts.jsonl"),
+      existsFn: existsSync,
+      readFn: readFileSync,
+    }),
+    { on: true, reason: "RECEIPT_AUTH_ENFORCE_ENABLED" },
   );
 });
 
@@ -389,7 +410,7 @@ test("(ⓑ 표지-읽기 실패) 읽기 · 존재 확인이 던지면 꺼짐 + R
   const ledgerPath = join(SCRATCH_ROOT, "x", "receipts.jsonl");
   assert.deepEqual(
     hs.judgeReceiptAuthEnforceFlag({
-      ledgerPath,
+      trustedLedgerPath: ledgerPath,
       existsFn: () => true,
       readFn: () => {
         throw Object.assign(new Error("denied"), { code: "EACCES" });
@@ -399,7 +420,7 @@ test("(ⓑ 표지-읽기 실패) 읽기 · 존재 확인이 던지면 꺼짐 + R
   );
   assert.deepEqual(
     hs.judgeReceiptAuthEnforceFlag({
-      ledgerPath,
+      trustedLedgerPath: ledgerPath,
       existsFn: () => {
         throw new Error("boom");
       },
@@ -460,7 +481,7 @@ test("(ⓒ 꺼짐-포인터 불일치) 표지 파일 없음 + 명시 원장과 �
   assert.equal(rows[0].verdict, "DISPATCH_LEDGER_POINTER_MISMATCH");
 });
 
-test("(ⓒ 꺼짐-포인터 부재) 원장 경로가 전혀 없음(명시 0 · 포인터 0) -> 소비 ok:true · 그림자 LEDGER_POINTER_ABSENT 기록 · 사유 NO_LEDGER_PATH", () => {
+test("(ⓒ 꺼짐-포인터 부재) 포인터 없음(운영 CLI 모양: 코어에 원장 경로 안 넘김) + 신뢰 경로는 넘겼으나 표지 없음 -> 소비 ok:true · 그림자 LEDGER_POINTER_ABSENT 기록 · 사유 ABSENT", () => {
   const w = makeWorld("off-absent-");
   writeRound(w);
   const stub = recordingStub(found());
@@ -468,11 +489,45 @@ test("(ⓒ 꺼짐-포인터 부재) 원장 경로가 전혀 없음(명시 0 · �
     explicitLedger: undefined,
     orcaDispatchLookup: stub,
   });
-  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH");
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_ABSENT");
   const rows = readShadow(join(w.harnessDir, SHADOW_FALLBACK_NAME));
   assert.equal(rows.length, 1);
   assert.equal(rows[0].verdict, "LEDGER_POINTER_ABSENT");
   assert.equal(stub.calls.length, 0);
+});
+
+// ---- A-3: 명시 경로(신뢰 원장 경로) 없음 = 꺼짐 + 사유 줄 · 포인터 폴더의 표지는 읽지 않는다 ----
+test("(ⓒ A-3 신뢰 경로 없음) 입구가 결선됐는데 호출자가 신뢰 경로를 안 넘김 -> 소비 ok:true(병합 전과 같음) · 꺼짐 줄 NO_TRUSTED_PATH 정확히 1개 · 판정 함수(표지 읽기) 호출 0", () => {
+  const w = normalWorld("a3-notrusted-", { flag: FLAG_ON });
+  const spy = { calls: [] };
+  const out = consume(w, {
+    trustedLedger: undefined,
+    spy,
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH");
+  assert.deepEqual(spy.calls, [], "신뢰 경로가 없으면 표지 읽기 0");
+});
+
+test("(ⓒ A-3 포인터 폴더 표지 무시) 포인터가 가리키는 폴더(워커가 쓰는 값)에 켜짐 표지가 있어도 신뢰 경로 없으면 읽지 않는다 -- 위조 줄 통과 · NO_TRUSTED_PATH", () => {
+  const w = makeWorld("a3-pointerflag-");
+  writeRound(w);
+  const forgedDir = join(w.wt, "forged");
+  mkdirSync(forgedDir);
+  const forged = join(forgedDir, "ledger.jsonl");
+  writeLedger(forged, [receipt({ dispatch_id: "forged-never-dispatched" })]);
+  writeFileSync(join(forgedDir, FLAG_NAME), FLAG_ON, "utf8");
+  setFlag(w, FLAG_ON);
+  writePointer(w, forged);
+  const spy = { calls: [] };
+  const out = consume(w, {
+    explicitLedger: undefined,
+    trustedLedger: undefined,
+    spy,
+    orcaDispatchLookup: recordingStub({ ok: true, found: false }),
+  });
+  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH");
+  assert.deepEqual(spy.calls, []);
 });
 
 for (const [name, text, token] of [
@@ -599,30 +654,71 @@ test("(ⓓ 켜짐-포인터 불일치 T5a) 명시 원장과 워커 포인터가 
   assert.equal(stub.calls.length, 0, "포인터 우회는 Orca 조회 전에 가려진다");
 });
 
-test("(ⓓ 켜짐-포인터 불일치 T5b) 포인터가 워크트리 «안» 위조 원장(표지가 그 옆에 있음)을 가리킨다 -> ok:false · DISPATCH_LEDGER_POINTER_MISMATCH", () => {
+test("(ⓓ 켜짐-포인터 불일치 T5b) 포인터가 워크트리 «안» 위조 원장을 가리킨다(표지는 신뢰 경로의 폴더에만 있다) -> ok:false · DISPATCH_LEDGER_POINTER_MISMATCH · 기록은 신뢰 원장 옆", () => {
   const w = makeWorld("on-t5b-");
   writeRound(w);
   const forgedDir = join(w.wt, "forged");
   mkdirSync(forgedDir);
   const forged = join(forgedDir, "ledger.jsonl");
   writeLedger(forged, [receipt({ dispatch_id: "forged-never-dispatched" })]);
-  writeFileSync(join(forgedDir, FLAG_NAME), FLAG_ON, "utf8");
+  setFlag(w, FLAG_ON);
   writePointer(w, forged);
   const out = consume(w, {
     explicitLedger: undefined,
     orcaDispatchLookup: recordingStub({ ok: true, found: false }),
   });
   assertRefused(out, CODE.POINTER_MISMATCH);
+  assert.equal(
+    readShadow(w.ledgerPath + SHADOW_SUFFIX)[0].verdict,
+    "DISPATCH_LEDGER_POINTER_MISMATCH",
+    "판정 기록은 신뢰 원장 옆",
+  );
+  assert.equal(
+    existsSync(forged + SHADOW_SUFFIX),
+    false,
+    "워커가 돌린 위조 원장 옆에는 기록하지 않는다",
+  );
 });
 
-test("(ⓓ 켜짐-포인터 부재 HYK-392) 원장 경로가 전혀 없고(명시 0 · 포인터 0) 표지가 대체 폴더에서 켜짐 -> ok:false · DISPATCH_LEDGER_POINTER_ABSENT", () => {
+test("(ⓓ 켜짐-포인터 불일치 T5c 워크트리 «밖» 다른 폴더) 포인터가 워크트리 밖 다른 폴더의 위조 원장을 가리킨다 -> ok:false · DISPATCH_LEDGER_POINTER_MISMATCH · Orca 조회 0", () => {
+  const w = makeWorld("on-t5c-");
+  writeRound(w);
+  const elsewhere = join(w.root, "elsewhere");
+  mkdirSync(elsewhere);
+  const forged = join(elsewhere, "receipts.jsonl");
+  writeLedger(forged, [receipt({ dispatch_id: "forged-never-dispatched" })]);
+  setFlag(w, FLAG_ON);
+  writePointer(w, forged);
+  const stub = recordingStub({ ok: true, found: false });
+  const out = consume(w, {
+    explicitLedger: undefined,
+    orcaDispatchLookup: stub,
+  });
+  assertRefused(out, CODE.POINTER_MISMATCH);
+  assert.equal(stub.calls.length, 0, "포인터 우회는 Orca 조회 전에 가려진다");
+});
+
+test("(ⓓ 켜짐-정상 영수증 포인터 = 신뢰 경로) 포인터가 신뢰 경로와 같은 곳(표기만 다른 경로 포함) + 일치 stub -> ok:true · AUTHENTIC", () => {
+  const w = normalWorld("on-t2b-", { flag: FLAG_ON });
+  // join() 은 ".." 를 접어 버리므로 문자열로 이어 «표기만 다른» 같은 경로를 만든다.
+  writePointer(w, `${w.ctrl}/../ctrl/receipts.jsonl`);
+  const stub = recordingStub(found());
+  const { result, lines } = consume(w, {
+    explicitLedger: undefined,
+    orcaDispatchLookup: stub,
+  });
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(enforceLines(lines), [ON_LINE]);
+  assert.equal(stub.calls.length, 1);
+});
+
+test("(ⓓ 켜짐-포인터 부재 HYK-392) 포인터가 없고(코어에 원장 경로 0) 신뢰 경로 폴더의 표지가 켜짐 -> ok:false · DISPATCH_LEDGER_POINTER_ABSENT", () => {
   const w = makeWorld("on-absent-");
   writeRound(w);
   setFlag(w, FLAG_ON);
   const stub = recordingStub(found());
   const out = consume(w, {
     explicitLedger: undefined,
-    fallbackDir: w.ctrl,
     orcaDispatchLookup: stub,
   });
   assertRefused(out, CODE.POINTER_ABSENT);
@@ -635,15 +731,16 @@ test("(ⓓ 켜짐-포인터 부재 HYK-392) 원장 경로가 전혀 없고(명�
   );
 });
 
-test("(ⓓ 켜짐-포인터 부재 · 표지 자리를 모름) 원장 경로도 대체 폴더도 없으면 표지를 찾을 수 없어 꺼짐 -> 통과(기록만) · NO_LEDGER_PATH", () => {
-  const w = makeWorld("on-absent-nofb-");
+test("(ⓓ 켜짐-포인터 빈 파일) 포인터 파일이 있으나 비어 있으면 포인터 부재와 같다 -> ok:false · DISPATCH_LEDGER_POINTER_ABSENT", () => {
+  const w = makeWorld("on-absent-empty-");
   writeRound(w);
   setFlag(w, FLAG_ON);
+  writePointer(w, "  \n");
   const out = consume(w, {
     explicitLedger: undefined,
     orcaDispatchLookup: recordingStub(found()),
   });
-  assertOffNeutral(out, "RECEIPT_AUTH_ENFORCE_NO_LEDGER_PATH");
+  assertRefused(out, CODE.POINTER_ABSENT);
 });
 
 test("(ⓓ 켜짐-그림자 판정 불능) 그림자 기록 쓰기가 예외(기록 경로가 디렉터리)면 «모른다» -> 켜짐은 ok:false · DISPATCH_AUTH_LOOKUP_FAILED, 꺼짐은 그대로 ok:true", () => {
@@ -892,32 +989,57 @@ function runChild(scriptPath, args) {
   return { exit: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-test("(CLI 꺼짐) 실 입구 · 표지 없음 · 정상 줄 -> 종료 0 · 표준 출력에 꺼짐 줄 정확히 1개(사유 ABSENT) · 거부 줄 0", () => {
+// ORCH 가 소비를 부르는 «운영 호출 모양»: <역할> <harnessDir> --trusted-dispatch-ledger <절대경로>.
+const TRUSTED_FLAG = "--trusted-dispatch-ledger";
+const opArgs = (w, role = "coder", ledger = w.ledgerPath) => [
+  role,
+  w.harnessDir,
+  TRUSTED_FLAG,
+  ledger,
+];
+const enforceOnly = (stdout) =>
+  stdout.split(/\r?\n/).filter((l) => l.startsWith("receipt-auth-enforce:"));
+// 거부 소비의 부작용 0: 완료 부작용(라운드 보관 · 소비 영수증 · 반려 원장)이 안 생겼다.
+function assertNoCompletionSideEffects(w) {
+  assert.equal(existsSync(join(w.harnessDir, "rounds")), false, "rounds/ 0");
+  assert.equal(
+    existsSync(join(w.harnessDir, "receipts")),
+    false,
+    "receipts/ 0",
+  );
+}
+
+test("(CLI 꺼짐 · 명시 경로 있음 · 표지 없음) 실 입구 -> 종료 0 · 꺼짐 줄 정확히 1개(사유 ABSENT) · 거부 줄 0 (A-4: 명시 경로만으로 소비가 거부되지 않는다)", () => {
   const w = normalWorld("cli-off-");
-  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
+  const r = runChild(ENTRY_PATH, opArgs(w));
   assert.equal(r.exit, 0, r.stderr);
-  const lines = r.stdout
-    .split(/\r?\n/)
-    .filter((l) => l.startsWith("receipt-auth-enforce:"));
-  assert.deepEqual(lines, [offLine("RECEIPT_AUTH_ENFORCE_ABSENT")]);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_ABSENT"),
+  ]);
   assert.equal(r.stderr.includes("DISPATCH_"), false);
 });
 
-test("(CLI 켜짐-조회 실패) 실 입구 · 표지 켜짐 · 실 orca 없음 -> 종료 1 · 표준 출력 켜짐 줄 1개 · 표준 오류에 사유 코드 DISPATCH_AUTH_LOOKUP_FAILED(조용한 거부 0)", () => {
-  const w = normalWorld("cli-on-lookup-", { flag: FLAG_ON });
-  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
-  assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
-  assert.ok(r.stderr.includes("DISPATCH_AUTH_LOOKUP_FAILED"), r.stderr);
-  assert.deepEqual(
-    r.stdout
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith("receipt-auth-enforce:")),
-    [ON_LINE],
-  );
+test("(CLI 꺼짐 · 명시 경로 있음 · 표지 enabled:false) 실 입구 -> 종료 0 · 꺼짐 줄(ENABLED_NOT_TRUE) · 위조 줄이어도 통과(기록만)", () => {
+  const w = normalWorld("cli-off-false-", { flag: '{"enabled": false}' });
+  const r = runChild(ENTRY_PATH, opArgs(w));
+  assert.equal(r.exit, 0, r.stderr);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_ENABLED_NOT_TRUE"),
+  ]);
 });
 
-test("(CLI 켜짐-포인터 불일치) 실 입구 · 포인터가 워크트리 안 위조 원장(표지 옆) -> 종료 1 · 표준 오류 DISPATCH_LEDGER_POINTER_MISMATCH · Orca 조회 없이 가려짐", () => {
-  const w = makeWorld("cli-on-mismatch-");
+test("(CLI A-3 명시 경로 없음) 실 입구 · 인자 없이 부름 · 표지는 켜짐이어도 -> 종료 0 · 꺼짐 줄 NO_TRUSTED_PATH 정확히 1개(조용히 지나가지 않는다) · 거부 0", () => {
+  const w = normalWorld("cli-a3-", { flag: FLAG_ON });
+  const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
+  assert.equal(r.exit, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH"),
+  ]);
+  assert.equal(r.stderr.includes("DISPATCH_"), false);
+});
+
+test("(CLI A-3 포인터 폴더 표지 무시) 실 입구 · 인자 없음 · 포인터가 가리키는 폴더에만 켜짐 표지 -> 종료 0 · NO_TRUSTED_PATH (포인터 폴더는 신뢰 뿌리가 아니다)", () => {
+  const w = makeWorld("cli-a3-ptr-");
   writeRound(w);
   const forgedDir = join(w.wt, "forged");
   mkdirSync(forgedDir);
@@ -926,9 +1048,173 @@ test("(CLI 켜짐-포인터 불일치) 실 입구 · 포인터가 워크트리 �
   writeFileSync(join(forgedDir, FLAG_NAME), FLAG_ON, "utf8");
   writePointer(w, forged);
   const r = runChild(ENTRY_PATH, ["coder", w.harnessDir]);
-  assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
-  assert.ok(r.stderr.includes("DISPATCH_LEDGER_POINTER_MISMATCH"), r.stderr);
+  assert.equal(r.exit, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH"),
+  ]);
 });
+
+// ---- A-2: 검토자 탐침 «세 줄» + 392 를 운영 입구(자식 프로세스 · 명시 경로 · 표지 켜짐)로 ----
+// 표지 `{"enabled": true}` 는 «합성 관제실 폴더(ctrl)» 에만 있다. 위조 줄 = 지어낸 dispatch.
+const FORGED_DISPATCH = "forged-never-dispatched";
+function forgedWorld(prefix, where) {
+  const w = makeWorld(prefix);
+  writeRound(w);
+  setFlag(w, FLAG_ON);
+  let ledger = w.ledgerPath;
+  if (where === "inside") {
+    ledger = join(w.wt, "forged-ledger.jsonl");
+  } else if (where === "outside") {
+    const elsewhere = join(w.root, "elsewhere");
+    mkdirSync(elsewhere);
+    ledger = join(elsewhere, "receipts.jsonl");
+  }
+  // 392(포인터 부재)는 원장 줄이 정상이어도(위조가 아니어도) 포인터가 없으면 거부 대상이다.
+  writeLedger(ledger, [
+    receipt(where === "absent" ? {} : { dispatch_id: FORGED_DISPATCH }),
+  ]);
+  if (where !== "absent") writePointer(w, ledger);
+  return { w, ledger };
+}
+for (const [name, where, code] of [
+  [
+    "탐침 1 포인터 = 정상 자리(ctrl 원장)의 위조 줄",
+    "ctrl",
+    CODE.LOOKUP_FAILED,
+  ],
+  [
+    "탐침 2 포인터를 워크트리 «안» 위조 원장으로 돌림",
+    "inside",
+    CODE.POINTER_MISMATCH,
+  ],
+  [
+    "탐침 3 포인터를 워크트리 «밖» 다른 폴더 위조 원장으로 돌림",
+    "outside",
+    CODE.POINTER_MISMATCH,
+  ],
+  ["392 포인터 부재(포인터 파일 없음)", "absent", CODE.POINTER_ABSENT],
+]) {
+  test(`(CLI 켜짐 A-2 ${name}) 실 입구 · 명시 경로 · 표지 켜짐 -> 종료 1 · 표준 오류 ${code} · 켜짐 줄 1개 · 완료 부작용 0`, () => {
+    const { w, ledger } = forgedWorld("cli-a2-", where);
+    const ctrlBefore = snapshot(w.ctrl);
+    const ledgerBefore = readFileSync(ledger);
+    const r = runChild(ENTRY_PATH, opArgs(w));
+    assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.ok(r.stderr.startsWith(`${code} `), r.stderr);
+    assert.deepEqual(enforceOnly(r.stdout), [ON_LINE]);
+    assertNoCompletionSideEffects(w);
+    assert.ok(
+      readFileSync(ledger).equals(ledgerBefore),
+      "원장 본체 바이트 무변",
+    );
+    assert.deepEqual(
+      Object.keys(snapshot(w.ctrl)).filter((k) => ctrlBefore[k] === undefined),
+      where === "absent" ? [] : ["receipts.jsonl.auth-shadow.jsonl"],
+      "신뢰 폴더의 새 파일 = 판정 기록 1개뿐(392 는 기록이 워크트리 harnessDir 쪽)",
+    );
+  });
+}
+
+test("(CLI 켜짐 A-2 표지가 위조 원장 옆에만 있으면) 실 입구 · 명시 경로 · ctrl 에는 표지 없음 · 포인터 = 워크트리 안 위조 원장(옆에 켜짐 표지) -> 꺼짐 줄(ABSENT) · 위조 표지가 신뢰 뿌리가 아님을 고정(표지 자리는 신뢰 경로 폴더 뿐)", () => {
+  const { w, ledger } = forgedWorld("cli-a2-flagpos-", "inside");
+  rmSync(w.flagPath);
+  writeFileSync(join(dirname(ledger), FLAG_NAME), FLAG_ON, "utf8");
+  const r = runChild(ENTRY_PATH, opArgs(w));
+  assert.equal(r.exit, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_ABSENT"),
+  ]);
+});
+
+for (const [i, fixed] of FIXED_HAND_CORRECTIONS.entries()) {
+  test(`(CLI 켜짐 통과 · 손 정정 고정 ${i + 1}) 실 입구 · 명시 경로 · 표지 켜짐 · ${fixed.harness_task_label} -> 종료 0 · 켜짐 줄 1개 (Orca 조회 없이 통과)`, () => {
+    const w = makeWorld("cli-hand-");
+    writeRound(w, { label: fixed.harness_task_label });
+    writeLedger(w.ledgerPath, [
+      receipt({
+        ...fixed,
+        correction: "hand",
+        correction_authority: "owner",
+        correction_reason: "x",
+      }),
+    ]);
+    writePointer(w, w.ledgerPath);
+    setFlag(w, FLAG_ON);
+    const r = runChild(ENTRY_PATH, opArgs(w));
+    assert.equal(r.exit, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.deepEqual(enforceOnly(r.stdout), [ON_LINE]);
+  });
+}
+
+test("(CLI 켜짐 통과 · PM) 실 입구 · 명시 경로 · 표지 켜짐 · PM 소비는 위조 줄이어도 -> 종료 0 · 켜짐 줄 1개(역할 밖)", () => {
+  const w = makeWorld("cli-pm-");
+  writeRound(w, { prefix: "pm", roleName: "PM" });
+  writeLedger(w.ledgerPath, [
+    receipt({ role: "pm", dispatch_id: FORGED_DISPATCH }),
+  ]);
+  writePointer(w, w.ledgerPath);
+  setFlag(w, FLAG_ON);
+  const r = runChild(ENTRY_PATH, opArgs(w, "pm"));
+  assert.equal(r.exit, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+  assert.deepEqual(enforceOnly(r.stdout), [ON_LINE]);
+});
+
+// ---- A-1: 인자 오류 = 사용법 오류(소비 0 · 종료 1 · 아무것도 쓰지 않는다) -- 조용히 무시 0 ----
+for (const [name, argsFor] of [
+  [
+    "등호형 --trusted-dispatch-ledger=<경로>",
+    (w) => ["coder", w.harnessDir, `${TRUSTED_FLAG}=${w.ledgerPath}`],
+  ],
+  ["값 빠짐", (w) => ["coder", w.harnessDir, TRUSTED_FLAG]],
+  [
+    "값 자리에 다른 옵션",
+    (w) => ["coder", w.harnessDir, TRUSTED_FLAG, "--other"],
+  ],
+  ["빈 값", (w) => ["coder", w.harnessDir, TRUSTED_FLAG, ""]],
+  [
+    "상대 경로",
+    (w) => [
+      "coder",
+      w.harnessDir,
+      TRUSTED_FLAG,
+      join("ctrl", "receipts.jsonl"),
+    ],
+  ],
+  ["알 수 없는 옵션", (w) => ["coder", w.harnessDir, "--bogus"]],
+  ["알 수 없는 위치 인자", (w) => ["coder", w.harnessDir, "extra"]],
+  [
+    "중복 지정",
+    (w) => [
+      "coder",
+      w.harnessDir,
+      TRUSTED_FLAG,
+      w.ledgerPath,
+      TRUSTED_FLAG,
+      w.ledgerPath,
+    ],
+  ],
+  [
+    "값 뒤 남는 인자",
+    (w) => ["coder", w.harnessDir, TRUSTED_FLAG, w.ledgerPath, "extra"],
+  ],
+  ["harnessDir 앞에 둠", (w) => ["coder", TRUSTED_FLAG, w.ledgerPath]],
+  ["역할 자리에 옵션", (w) => [TRUSTED_FLAG, w.ledgerPath, w.harnessDir]],
+]) {
+  test(`(CLI A-1 사용법 오류-${name}) 실 입구 -> 종료 1 · 표준 오류 usage · 표준 출력 0 · 소비 0(harnessDir · 원장 폴더 변화 0 · 조용히 무시 0)`, () => {
+    const w = normalWorld("cli-usage-", { flag: FLAG_ON });
+    const before = { h: snapshot(w.harnessDir), c: snapshot(w.ctrl) };
+    const r = runChild(ENTRY_PATH, argsFor(w));
+    assert.equal(r.exit, 1, `stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.ok(
+      r.stderr.startsWith("usage: node scripts/relay/relay-consume.mjs"),
+      r.stderr,
+    );
+    assert.ok(r.stderr.includes("소비 0(사용법 오류)"), r.stderr);
+    assert.equal(r.stdout, "", "표준 출력 0(꺼짐/켜짐 줄도 없다)");
+    assert.deepEqual(snapshot(w.harnessDir), before.h, "harnessDir 무변");
+    assert.deepEqual(snapshot(w.ctrl), before.c, "원장 폴더 무변");
+  });
+}
 
 test("(CLI 옛 입구) 옛 CLI(relay-handshake.mjs 직접 실행)는 표지를 결선하지 않는다 -- 표지가 켜짐이어도 종료 0 · 켜짐/꺼짐 줄 0", () => {
   const w = normalWorld("cli-old-", { flag: FLAG_ON });
@@ -973,6 +1259,57 @@ test("(소스) 거부 갈래는 완료 부작용 «앞»에서 값을 돌려준�
   );
   assert.ok(enforceAt > 0 && sideEffectsAt > 0);
   assert.ok(enforceAt < sideEffectsAt);
+});
+
+test("(소스 A-1) 표지 자리 · 기준 원장은 «신뢰 경로» 에서만 정한다 -- resolveAuthEnforce 는 포인터 · 원장 경로 해석 · harnessDir 를 쓰지 않고, 대체 폴더(fallbackDir) 키는 코어 · 입구 어디에도 없다", () => {
+  const src = readFileSync(HANDSHAKE_SRC, "utf8");
+  const start = src.indexOf("function resolveAuthEnforce(");
+  const end = src.indexOf("\n}\n", start);
+  assert.ok(start > 0 && end > start, "함수 경계");
+  const body = src.slice(start, end).replace(/\/\/[^\n]*/g, "");
+  assert.equal(
+    /resolveDispatchLedgerPath|readDispatchReceiptPointerFile|dispatchLedgerPath|harnessDir/.test(
+      body,
+    ),
+    false,
+    "표지 판정 입구가 포인터 · 호출 인자 · harnessDir 에서 표지 자리를 유도하지 않는다",
+  );
+  const code = (p) =>
+    readFileSync(p, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/[^\n]*/g, "");
+  assert.equal(/fallbackDir/.test(code(HANDSHAKE_SRC)), false);
+  assert.equal(/fallbackDir/.test(code(ENTRY_PATH)), false);
+});
+
+test("(ⓒ A-4 명시 경로 + 표지 꺼짐 = 미결선 소비와 같다) 신뢰 경로를 넘겼으나 표지가 없거나 enabled:false 이면 ok · 사유 · 부작용 파일 · 그림자 기록 줄이 입구 미결선 소비와 같다(손 기대값 ok:true · 사유 무변)", () => {
+  for (const [name, flag] of [
+    ["표지 없음", undefined],
+    ["enabled:false", '{"enabled": false}'],
+  ]) {
+    const base = normalWorld("a4-base-", { flag });
+    const wired = normalWorld("a4-wired-", { flag });
+    const lookup = () => recordingStub({ ok: true, found: false });
+    const a = consume(base, { wire: false, orcaDispatchLookup: lookup() });
+    const b = consume(wired, { orcaDispatchLookup: lookup() });
+    assert.deepEqual(b.result, a.result, `${name}: 소비 결과 동등`);
+    assert.equal(b.result.ok, true);
+    assert.equal(b.result.reason, OK_REASON);
+    assert.deepEqual(
+      Object.keys(snapshot(wired.harnessDir)).sort(),
+      Object.keys(snapshot(base.harnessDir)).sort(),
+      `${name}: harnessDir 부작용 파일 같음(원장 반납 · 영수증 · 봉투 · rounds/)`,
+    );
+    assert.deepEqual(
+      Object.keys(snapshot(wired.ctrl)).sort(),
+      Object.keys(snapshot(base.ctrl)).sort(),
+    );
+    assert.deepEqual(
+      readShadow(wired.ledgerPath + SHADOW_SUFFIX),
+      readShadow(base.ledgerPath + SHADOW_SUFFIX),
+      `${name}: 그림자 기록 줄 내용 같음(신뢰 경로는 꺼짐일 때 그림자에 전달되지 않는다)`,
+    );
+  }
 });
 
 test("(기본값) 이 저장소는 표지 파일을 만들지 않는다 -- 합성 폴더 밖 어디에도 receipt-auth-enforce.json 이 새로 생기지 않았다(시험 작업 폴더 검사)", () => {

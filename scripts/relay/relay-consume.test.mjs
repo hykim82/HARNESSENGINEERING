@@ -374,8 +374,11 @@ test("(소스) 입구는 export 된 소비 함수를 부르고 orca 직접 실�
     "입구 자신은 프로세스를 띄우지 않는다(어댑터의 execFn 만)",
   );
   assert.equal(/["'`]orca["'`]/.test(code), false, "orca 리터럴 0");
+  // HYK-390-auth-enforce-2: 사용법 오류(소비 0)를 `process.exitCode = 1` 로 끝내려고 «종료 호출»
+  // `process.exit(` 만 막는 꼴로 좁혔다(옛: `process\.exit` 접두 전체). 옛 CLI 의 종료 호출 ·
+  // argv[2] · argv[3] 읽기 · 소비 함수(checkRelayHandshake) 복사 금지는 그대로다.
   assert.equal(
-    /checkRelayHandshake|process\.exit|process\.argv\[[23]\]/.test(code),
+    /checkRelayHandshake|process\.exit\s*\(|process\.argv\[[23]\]/.test(code),
     false,
     "CLI 본문(인자 해석 · 종료 코드)을 복사하지 않는다",
   );
@@ -386,16 +389,19 @@ test("(소스) 입구를 import 만 해서는 아무것도 실행되지 않는�
   assert.equal(typeof mod.runRelayConsume, "function");
   assert.equal(typeof mod.wireAuthShadowLookup, "function");
   assert.equal(typeof mod.wireReceiptAuthEnforce, "function");
+  assert.equal(typeof mod.parseRelayConsumeArgs, "function");
 });
 
 // --------------------------------------------------------------------------
 // HYK-390-auth-enforce-1: 입구의 표지 결선(wireReceiptAuthEnforce). 새 칸 -- 위 칸들의
 // 뜻은 그대로다. 합성 원장 폴더의 표지 파일만 읽는다(실 표지 0).
 // --------------------------------------------------------------------------
-test("(표지 결선) wireReceiptAuthEnforce 가 이은 판정은 «원장 옆 표지»만 읽는다 -- 없음 = 꺼짐 · {enabled:true} = 켜짐 · 이전 기본값을 돌려준다", async () => {
+test("(표지 결선) wireReceiptAuthEnforce 가 이은 판정은 «신뢰 원장 경로의 폴더 표지»만 읽는다 -- 없음 = 꺼짐 · {enabled:true} = 켜짐 · 이전 기본값을 돌려준다", async () => {
   const mod = await import("./relay-consume.mjs");
   const w = makeWorld("enforce-wire-");
-  const previous = mod.wireReceiptAuthEnforce();
+  const previous = mod.wireReceiptAuthEnforce({
+    trustedLedgerPath: w.ledgerPath,
+  });
   try {
     const first = await consumeWithCapture(w);
     assert.equal(first.ok, true);
@@ -439,3 +445,158 @@ async function consumeWithCapture(w) {
     console.log = original;
   }
 }
+
+// --------------------------------------------------------------------------
+// HYK-390-auth-enforce-2: 입구의 «명시 인자 해석»(parseRelayConsumeArgs) · 신뢰 경로 결선.
+// --------------------------------------------------------------------------
+const FLAG = "--trusted-dispatch-ledger";
+const ABS = join(tmpdir(), "x", "receipts.jsonl");
+test("(인자 해석) 명시 원장 경로 인자: 정상 모양만 받고 그 밖(등호형 · 값 빠짐 · 상대 경로 · 알 수 없음 · 중복 · 자리 오류)은 전부 사용법 오류 -- 조용히 무시 0", async () => {
+  const { parseRelayConsumeArgs } = await import("./relay-consume.mjs");
+  const parse = (...a) => parseRelayConsumeArgs(["node", "x", ...a]);
+  assert.deepEqual(parse(), { ok: true }, "인자 없음은 옛 CLI 사용법에 맡김");
+  assert.deepEqual(parse("coder"), { ok: true });
+  assert.deepEqual(parse("coder", "H"), { ok: true });
+  assert.deepEqual(parse("coder", "H", FLAG, ABS), {
+    ok: true,
+    trustedLedgerPath: ABS,
+  });
+  for (const bad of [
+    ["coder", "H", `${FLAG}=${ABS}`],
+    ["coder", "H", FLAG],
+    ["coder", "H", FLAG, ""],
+    ["coder", "H", FLAG, "--other"],
+    ["coder", "H", FLAG, join("rel", "receipts.jsonl")],
+    ["coder", "H", "--bogus"],
+    ["coder", "H", "extra"],
+    ["coder", "H", FLAG, ABS, FLAG, ABS],
+    ["coder", "H", FLAG, ABS, "extra"],
+    ["coder", FLAG, ABS],
+    ["coder", FLAG],
+    [FLAG, ABS, "H"],
+  ]) {
+    const got = parse(...bad);
+    assert.equal(got.ok, false, `사용법 오류여야 함: ${bad.join(" ")}`);
+    assert.equal(typeof got.reason, "string");
+    assert.ok(got.reason.length > 0);
+  }
+});
+
+// 운영 호출 모양(코어에 dispatchLedgerPath 를 안 넘김 -- CLI 와 같다)으로 «실제 입구 결선 함수»
+// 를 써서 소비한다. Orca 는 주입 spawnSync(실 orca 0).
+async function consumeAsOperational(w, { trustedLedgerPath, spawnSyncFn }) {
+  const mod = await import("./relay-consume.mjs");
+  const prevShadow = mod.wireAuthShadowLookup({ spawnSyncFn });
+  const prevEnforce = mod.wireReceiptAuthEnforce({ trustedLedgerPath });
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    const result = checkRelayHandshake({
+      role: "coder",
+      harnessDir: w.harnessDir,
+      now: NOW_MS,
+    });
+    return {
+      result,
+      lines: lines.filter((l) => l.startsWith("receipt-auth-enforce:")),
+    };
+  } finally {
+    console.log = original;
+    configureAuthShadowDefaults(prevShadow);
+    configureReceiptAuthEnforceDefaults(prevEnforce);
+  }
+}
+const ledgerLine = (over = {}) =>
+  `${JSON.stringify({
+    recorded_at: new Date(DROPPED_MS + 60_000).toISOString(),
+    runtime_task_id: RUNTIME_ID,
+    dispatch_id: DISPATCH_ID,
+    assignee_pane_key: PANE,
+    dispatch_timestamp_utc: new Date(DROPPED_MS).toISOString(),
+    dispatch_timestamp_source: "response.dispatched_at",
+    role: "coder",
+    harness_task_label: LABEL,
+    ...over,
+  })}\n`;
+const ON =
+  "receipt-auth-enforce: 진위 차단 켜짐(RECEIPT_AUTH_ENFORCE_ENABLED) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)";
+const NOT_FOUND = fakeSpawnSync({ ok: true, result: { dispatch: null } });
+
+for (const [name, where, state] of [
+  ["탐침 1 포인터 = 정상 자리 위조 줄", "ctrl", "DISPATCH_RECORD_UNAUTHENTIC"],
+  [
+    "탐침 2 포인터 = 워크트리 안 위조 원장",
+    "inside",
+    "DISPATCH_LEDGER_POINTER_MISMATCH",
+  ],
+  [
+    "탐침 3 포인터 = 워크트리 밖 다른 폴더 위조 원장",
+    "outside",
+    "DISPATCH_LEDGER_POINTER_MISMATCH",
+  ],
+  ["392 포인터 파일 없음", "absent", "DISPATCH_LEDGER_POINTER_ABSENT"],
+]) {
+  test(`(입구 결선 · 켜짐 A-2 ${name}) 입구의 실제 결선 함수 + 명시 경로 + 표지 켜짐 -> ok:false · ${state}`, async () => {
+    const w = makeWorld("op-");
+    writeFileSync(
+      join(dirname(w.ledgerPath), "receipt-auth-enforce.json"),
+      '{"enabled": true}',
+      "utf8",
+    );
+    let ledger = w.ledgerPath;
+    if (where === "inside")
+      ledger = join(dirname(w.harnessDir), "forged.jsonl");
+    if (where === "outside") {
+      mkdirSync(join(w.root, "elsewhere"));
+      ledger = join(w.root, "elsewhere", "receipts.jsonl");
+    }
+    writeFileSync(ledger, ledgerLine({ dispatch_id: "forged" }), "utf8");
+    if (where === "absent") {
+      rmSync(join(w.harnessDir, "dispatch-receipt-path.txt"));
+    } else {
+      writeFileSync(join(w.harnessDir, "dispatch-receipt-path.txt"), ledger);
+    }
+    const out = await consumeAsOperational(w, {
+      trustedLedgerPath: w.ledgerPath,
+      spawnSyncFn: NOT_FOUND,
+    });
+    assert.equal(out.result.ok, false, out.result.reason);
+    assert.equal(out.result.state, state);
+    assert.deepEqual(out.lines, [ON]);
+    assert.equal(existsSync(join(w.harnessDir, "rounds")), false, "부작용 0");
+  });
+}
+
+test("(입구 결선 · 켜짐 정상) 포인터 = 명시 경로 · 일치하는 Orca 응답 -> ok:true · 켜짐 줄 1개", async () => {
+  const w = makeWorld("op-ok-");
+  writeFileSync(
+    join(dirname(w.ledgerPath), "receipt-auth-enforce.json"),
+    '{"enabled": true}',
+    "utf8",
+  );
+  const out = await consumeAsOperational(w, {
+    trustedLedgerPath: w.ledgerPath,
+    spawnSyncFn: fakeSpawnSync(showOk()),
+  });
+  assert.equal(out.result.ok, true, out.result.reason);
+  assert.deepEqual(out.lines, [ON]);
+});
+
+test("(입구 결선 · A-3 명시 경로 없음) 입구가 신뢰 경로 없이 결선되면 표지가 켜짐이어도 꺼짐 줄 NO_TRUSTED_PATH · 위조 줄 통과(기록만)", async () => {
+  const w = makeWorld("op-notrusted-");
+  writeFileSync(
+    join(dirname(w.ledgerPath), "receipt-auth-enforce.json"),
+    '{"enabled": true}',
+    "utf8",
+  );
+  writeFileSync(w.ledgerPath, ledgerLine({ dispatch_id: "forged" }), "utf8");
+  const out = await consumeAsOperational(w, {
+    trustedLedgerPath: undefined,
+    spawnSyncFn: NOT_FOUND,
+  });
+  assert.equal(out.result.ok, true, out.result.reason);
+  assert.deepEqual(out.lines, [
+    "receipt-auth-enforce: 진위 차단 꺼짐(RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)",
+  ]);
+});
