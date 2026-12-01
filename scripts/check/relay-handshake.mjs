@@ -4208,44 +4208,6 @@ function prepareCallerShadow({
   };
 }
 
-// HYK-268-caller-shadow-2: checkRelayHandshake 의 «검문을 다 통과한 뒤» 꼬리를 그대로
-// 옮겨 왔다(max-lines-per-function 상한 · 같은 호출 · 같은 순서 · 같은 반환). 보탠 것은
-// 호출자 기록 둘뿐이다 -- caller 칸은 영수증에 실리고, 그림자 줄은 완료 부작용이 거부 없이
-// 끝난 «뒤»(거부되지 않은 소비 1건당 1줄)에 쓴다. 어느 쪽도 반환값을 바꾸지 않는다.
-function completeConsumption({
-  role,
-  harnessDir,
-  core,
-  dispatchLedgerPath,
-  dispatchId,
-  callerSink,
-  nowMs,
-}) {
-  const { taskContent, resultContent, droppedMatch, doneMatch } = core;
-  const callerShadow = prepareCallerShadow({
-    role,
-    taskId: core.taskId,
-    harnessDir,
-    dispatchLedgerPath,
-    callerSink,
-    nowMs,
-  });
-  const sideEffectVerdict = runCompletionSideEffects({
-    role,
-    harnessDir,
-    taskId: core.taskId,
-    taskContent,
-    resultContent,
-    droppedMatch,
-    doneMatch,
-    dispatchId,
-    caller: callerShadow.caller,
-  });
-  if (sideEffectVerdict) return sideEffectVerdict;
-  callerShadow.write();
-
-  return { ok: true, reason: `relay handshake ok for ${core.taskId}` };
-}
 // ===== HYK-268-caller-shadow-2 END =====
 
 // HYK-434-lint-1: extracted from checkRelayHandshake (same ESLint max-lines-
@@ -4314,6 +4276,47 @@ function resolveDispatchAndG1Verdict({
   if (!g1Verdict.ok) return g1Verdict;
 
   return null;
+}
+
+// HYK-268-caller-shadow-2: checkRelayHandshake 의 «검문을 다 통과한 뒤» 꼬리를 그대로
+// 옮겨 왔다(max-lines-per-function 상한 · 같은 호출 · 같은 순서 · 같은 반환). 보탠 것은
+// 호출자 기록 둘뿐이다 -- caller 칸은 영수증에 실리고, 그림자 줄은 완료 부작용이 거부 없이
+// 끝난 «뒤»(거부되지 않은 소비 1건당 1줄)에 쓴다. 어느 쪽도 반환값을 바꾸지 않는다.
+// (위치: 진위 거부 갈래(resolveDispatchAndG1Verdict) «뒤» -- 소스 순서 시험이 거부 판정 호출이
+// 완료 부작용 호출보다 앞서는 것을 고정한다.)
+function completeConsumption({
+  role,
+  harnessDir,
+  core,
+  dispatchLedgerPath,
+  dispatchId,
+  callerSink,
+  nowMs,
+}) {
+  const { taskContent, resultContent, droppedMatch, doneMatch } = core;
+  const callerShadow = prepareCallerShadow({
+    role,
+    taskId: core.taskId,
+    harnessDir,
+    dispatchLedgerPath,
+    callerSink,
+    nowMs,
+  });
+  const sideEffectVerdict = runCompletionSideEffects({
+    role,
+    harnessDir,
+    taskId: core.taskId,
+    taskContent,
+    resultContent,
+    droppedMatch,
+    doneMatch,
+    dispatchId,
+    caller: callerShadow.caller,
+  });
+  if (sideEffectVerdict) return sideEffectVerdict;
+  callerShadow.write();
+
+  return { ok: true, reason: `relay handshake ok for ${core.taskId}` };
 }
 
 // HYK-257-done-stamp-lint-1: extracted from checkRelayHandshake (same
