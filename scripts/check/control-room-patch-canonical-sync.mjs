@@ -444,6 +444,27 @@ export const MENTION_BASELINE = Object.freeze([
     reason:
       "frozen fixture for HYK-472's own patch-apply byte-identity tests (applied copy of the snapshot above), not compared against seat-proof canonical anywhere",
   },
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-01-hyk507-judge-root-before.ps1.txt",
+    role: "reference",
+    reason:
+      "HYK-507 frozen full-file snapshot (LF-normalized byte copy of the live control-room dispatch-worker.ps1) for HYK-507's own patch-apply byte-identity tests; incidentally contains the pinned function's live body verbatim because it is a whole-file copy -- no sync test treats it as a canonical copy (supervisor prior approval, ruling 1805; precedent HYK-472 entries)",
+  },
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-01-hyk507-judge-root-stage1-applied.ps1.txt",
+    role: "reference",
+    reason:
+      "HYK-507 frozen fixture (stage-1 applied copy of the snapshot above) for HYK-507's own patch-apply byte-identity tests; the pinned function body is untouched by stage 1 and stays equal to canonical (HYK-507 tests run seat-proof-wrapper-shape against it: WRAPPER_CHANGED NO)",
+  },
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-01-hyk507-judge-root-applied.ps1.txt",
+    role: "reference",
+    reason:
+      "HYK-507 frozen fixture (stage-1+2 applied copy; the two on-hold edits inside the pinned function are NOT applied here) for HYK-507's own patch-apply byte-identity tests; function body still equals canonical (HYK-507 tests run seat-proof-wrapper-shape against it: WRAPPER_CHANGED NO)",
+  },
 ]);
 
 function validateMentionBaseline(baseline) {

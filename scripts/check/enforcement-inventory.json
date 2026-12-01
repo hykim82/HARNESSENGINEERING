@@ -395,7 +395,7 @@
       "uncertain_exit": null,
       "owner": "ORCH",
       "claude_only": false,
-      "invocation_note": "Not hook-installed anywhere -- ORCH calls this directly (`node relay-handshake.mjs <role>`) at consume time. install_targets is empty by design; ALIVE here means 'script+test exist and pass', not 'wired into a hook'. HYK-390-auth-shadow-2: this entry point never wires the Orca authenticity lookup (receipt shadow rows stay lookup_not_wired); the wired entry is `relay-consume` below."
+      "invocation_note": "Not hook-installed anywhere -- ORCH calls this directly (`node relay-handshake.mjs <role>`) at consume time. install_targets is empty by design; ALIVE here means 'script+test exist and pass', not 'wired into a hook'. HYK-390-auth-shadow-2: this entry point never wires the Orca authenticity lookup (receipt shadow rows stay lookup_not_wired); the wired entry is `relay-consume` below. HYK-268-caller-shadow-2 (identity axis piece B, RECORD-ONLY, no flag, zero blocking): every completed consumption -- through this entry AND through relay-consume -- adds a sibling field `caller` ({pane8, relation, env_vs_registry, env_role, registry_role, entry, reason}; computed by actor-identity.mjs judgeActorIdentity; `binding` is untouched) to the consumption receipt and appends ONE row to `<ledger>.caller-shadow.jsonl` next to the ledger (trusted path > explicit param > pointer; row field `ledger_source` says which -- a `pointer` row is weak evidence because the pointer file is worker-writable). Reads only env ORCA_PANE_KEY and HARNESS_ROLE. A failed write prints one stderr line `호출자 그림자 기록 실패(<code>)`; no ledger path prints one stdout line `호출자 그림자 기록 생략(NO_LEDGER_PATH)`; neither changes the consumption result. Blocking (SELF_ASSIGNEE refusal) is piece E, behind a marker, turning it on needs the owner's explicit yes. See docs/enforcement-known-gaps.md gap#110."
     },
     {
       "id": "relay-consume",
@@ -893,6 +893,20 @@
       "claude_only": false,
       "hyk336_note": "HYK-336: 관제실 «라이브» 규칙 파일이 저장소에 커밋된 사본과 조용히 갈라지는 것을 잡는다 (기존 HYK-330/335 계열 «패치 고정» 시험은 커밋 사본만 읽어 라이브 파일 훼손을 못 잡았다). checkNativeGitHook의 UNJUDGABLE/NOT_INSTALLED/DRIFT/ALIVE 4상태 로직을 CONTROL_ROOM 플레이스홀더 루트에 재사용한 checkControlRoomDoc으로 판정한다 -- 새 감시기를 발명하지 않는다.",
       "honesty_note": "이 감시는 누군가 selfcheck를 «돌려야» 뜬다 (좌석 기동시 selfcheck-freshness 훅이 낡음을 알리지만 그 자체가 실행 강제는 아니다). 또한 sha256 지문 대조는 «달라졌다»만 말하며 «계약 절이 지워졌는지» 여부는 구별하지 못한다 -- 그래서 scripts/check/fixtures/control-room-live-baseline/README.md가 «라이브를 의도적으로 고칠 때마다 같은 커밋에서 이 사본도 갱신하라»는 규율을 명시한다. 대상 파일은 worker-dispatch-rule.md 하나로 시작하며 범위를 넓히지 않았다."
+    },
+    {
+      "id": "judge-root-guard",
+      "substrate": "manual",
+      "script": "scripts/check/judge-root-guard.mjs",
+      "test": "scripts/check/hyk507-judge-root.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a RECORD-by-default guard (an OBSERVER until the owner's explicit yes turns the block marker on), not an anchor. Run from the judge place (the main clone) by the control-room dispatcher AFTER the HYK-507 patch documents are applied, it compares the main clone's HEAD with `git ls-remote origin refs/heads/master` and counts its `scripts/` porcelain lines. Anything but HEAD == origin master AND zero dirty lines is an anomaly: in the default RECORD mode it prints ONE reason line and lets the delivery continue (one inbox line only when the state CHANGES); only when the control-room marker file is a JSON object whose `enabled` is exactly boolean true does it refuse. An unreachable remote is never replaced by the local origin/master ref. A missing judge file in the main clone is refused in both modes (JUDGE_CLI_MISSING_IN_MASTER).",
+      "expected_good": "n/a -- run against a synthetic main clone (mkdtemp git repo + local bare origin, zero network): clean and equal -> exit 0 and silent; behind / dirty / unreachable origin in RECORD mode -> exit 0 + one reason line; the same cases with a marker that is exactly `{\"enabled\": true}` -> exit 1; marker values absent / empty / broken JSON / array / string / `\"true\"` / 1 / false -> RECORD. The same inbox line is not written twice for an unchanged state. The patch documents applied to fixed copies make the dispatcher call the main-clone copy of every judge file: a worker-side always-pass stub does not change the decision (ALWAYS_PASS_WORKER_COPY), and a missing main-clone file is refused with a reason in both modes (JUDGE_CLI_MISSING_IN_MASTER). Eight mutations (J1-J8) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-507-judge-root-1 self-registration (OBSERVER convention, same as idle-overstop-watch above). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patches go live only after merge + the ORCH applies them with control-room-patch-apply.mjs (stage 1 first). Two of the 18 sites (dispatch-worker.ps1:604 and :640) sit inside the fingerprinted seat-proof wrapper function body and are on HOLD until the canonical fingerprint is refreshed in a separate round. The main clone is writable by the same account, the marker file is writable by the ORCH, and in RECORD mode a behind or dirty main clone does not stop a delivery. See docs/enforcement-known-gaps.md gap#109."
     }
   ]
 }
