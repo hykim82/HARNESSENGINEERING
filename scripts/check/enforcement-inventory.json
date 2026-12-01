@@ -893,6 +893,21 @@
       "claude_only": false,
       "hyk336_note": "HYK-336: 관제실 «라이브» 규칙 파일이 저장소에 커밋된 사본과 조용히 갈라지는 것을 잡는다 (기존 HYK-330/335 계열 «패치 고정» 시험은 커밋 사본만 읽어 라이브 파일 훼손을 못 잡았다). checkNativeGitHook의 UNJUDGABLE/NOT_INSTALLED/DRIFT/ALIVE 4상태 로직을 CONTROL_ROOM 플레이스홀더 루트에 재사용한 checkControlRoomDoc으로 판정한다 -- 새 감시기를 발명하지 않는다.",
       "honesty_note": "이 감시는 누군가 selfcheck를 «돌려야» 뜬다 (좌석 기동시 selfcheck-freshness 훅이 낡음을 알리지만 그 자체가 실행 강제는 아니다). 또한 sha256 지문 대조는 «달라졌다»만 말하며 «계약 절이 지워졌는지» 여부는 구별하지 못한다 -- 그래서 scripts/check/fixtures/control-room-live-baseline/README.md가 «라이브를 의도적으로 고칠 때마다 같은 커밋에서 이 사본도 갱신하라»는 규율을 명시한다. 대상 파일은 worker-dispatch-rule.md 하나로 시작하며 범위를 넓히지 않았다."
+    },
+    {
+      "id": "rejected-report-scan",
+      "substrate": "manual",
+      "script": "scripts/relay/rejected-report-scan.mjs",
+      "test": "scripts/relay/rejected-report-scan.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is an OBSERVER, not a gate and not an anchor. It never blocks a dispatch, consumption, commit, PR or seat, never writes a file, never calls Orca (no child process) and ALWAYS exits 0 (a broken input prints ONE reason line and still exits 0). It reads a saved copy of `orca orchestration check --peek --json` (`--queue-json <file>`), an optional dispatch-receipts.jsonl (`--ledger <absolute path>`) and an optional result file (`--result-file <path>`), and prints ONE line per message that carries the vendor rejection mark `_orcaLifecycleRejection` in its payload.",
+      "expected_good": "n/a -- `node scripts/relay/rejected-report-scan.mjs --queue-json <copy> --ledger <abs path> [--result-file <path>]` prints, per rejected message in time order, `<KST> <type> <label|-> <dispatch> rejected=<code> reason=<capability_missing|capability_revoked|other> file_done=<yes|no|no-file|multi> envelope=not-scanned report_path=<value|-> subject=\"<first 60 chars>\"`; accepted reports are never printed as rejected; with nothing rejected it prints `rejected-report-scan: none (scanned <n> messages)`. Seven mutations (R1-R7) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-458-reject-scan-1 self-registration (OBSERVER convention, same as ci-fail-annotate and skip-review-usage). HYK-458 slice 1 (owner ruling 1925 answer 2): Orca rejects a report sent with a missing/revoked dispatch capability, replaces the message body with a rejection string and adds `_orcaLifecycleRejection{code,reason}` to the payload, while our consumption path never reads the queue. This module only makes that event visible. Honesty: it is wired to NOTHING (no production module imports it; the live peek wiring is out of scope), so it sees only a queue copy somebody saved; the queue cap (100) hides older rejections; the rejection mark is one vendor field (a rename makes it silently 0 rows); `file_done` is only a column-0 `>>> DONE:` count in the one result file the caller passes (no label match, no quote masking, no done_stamped_by check); `envelope` is always `not-scanned`; only the `dispatch_capability_invalid` code with the missing/revoked reasons was ever seen in real data and no real queue/ledger/Orca was read by the tests; Linux CI / Node 20 not run. Gap number 109 is PROVISIONAL (to be fixed at the pre-publish master merge). See docs/enforcement-known-gaps.md gap#109.",
+      "invocation_note": "Run by hand (ORCH or a human) against a saved `check --peek --json` copy; not hook-installed, not called by the watch cycle, the consumer or the dispatcher."
     }
   ]
 }
