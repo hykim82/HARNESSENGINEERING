@@ -115,6 +115,12 @@ import { runRateLimitStallOnce } from "./rate-limit-stall-wire.mjs";
 // ⛔OBSERVER · 앵커 아님(HUD 파일은 ORCH 도 쓸 수 있다 -- usage-threshold-core.mjs
 // 머리). opt-in(기본 null)이라 기존 호출자·기존 시험은 한 글자도 바뀌지 않는다.
 import { runUsageThresholdOnce } from "./usage-threshold-wire.mjs";
+// HYK-395-overstop-wire-1 (S2 결선) -- 유휴 정지 과잉 판정(S1 코어)을 회차마다 한 번
+// 부르고 watch.log 에 `overstop_*` 조각 한 줄을 남긴다. ⛔알림만: 자동 착수 0 · 차단 0 ·
+// 회차 종료 코드 관여 0(이 결과는 detectorResult 에 닿지 않는다). 읽기 전용이며 설정 값(문턱)은
+// scripts/supervisor/idle-overstop-config.json 한 곳에서만 온다. 통지 · 아침 보고는 이
+// 조각을 reach-report-core.mjs AXES 가 읽어 만든다(새 알림 길 0).
+import { runIdleOverstopOnce } from "./idle-overstop-wire.mjs";
 // HYK-255-s1-anchor-seal-1 (S1 봉인 일지) -- ㄱ 보조 원천을 유형별 머클 뿌리로 접어
 // «뿌리가 바뀐 회차에만» 봉인 줄 1개를 원격 anchor-seal 가지에 non-force push 한다.
 // 기본 꺼짐(opt-in 인자 `--anchor-seal-remote` 가 없으면 이 단계는 실행되지 않고
@@ -1791,6 +1797,14 @@ function usageThresholdLogSegment(result) {
   return typeof result.segment === "string" ? result.segment : null;
 }
 
+// HYK-395-overstop-wire-1 -- watch.log 한 줄 안의 `overstop_*` 조각. 회차마다 «항상»
+// 한 줄(OVERSTOP 이 아니어도 · UNDECIDABLE · 단계 실패도 조각이 된다). 단계를 안 부른
+// 직접 호출자(기존 buildLogLine 단위 시험)는 인자가 없어 null -> 줄이 한 글자도 달라지지 않는다.
+function idleOverstopLogSegment(result) {
+  if (!isPlainObject(result) || result.notRun === true) return null;
+  return typeof result.segment === "string" ? result.segment : null;
+}
+
 // HYK-255-s1-anchor-seal-1 -- watch.log 한 줄 안의 `anchor-seal:` 구간. 단계가 실행되지
 // 않은(opt-in 아님) 호출자는 null 이라 로그 줄이 한 글자도 달라지지 않는다(회귀 0).
 // 실패는 «FAILED» 토큰으로 시끄럽게 남는다(조용한 생략 금지).
@@ -2536,6 +2550,9 @@ export function buildLogLine({
   // HYK-255-s1-anchor-seal-1: 기존 호출자 전부는 이 인자를 안 주므로 undefined ->
   // anchorSealLogSegment 가 null -> 로그 줄이 한 글자도 달라지지 않는다.
   anchorSeal,
+  // HYK-395-overstop-wire-1: 기존 buildLogLine 직접 호출자 전부는 이 인자를 안 주므로
+  // undefined -> idleOverstopLogSegment 가 null -> 로그 줄이 한 글자도 달라지지 않는다.
+  idleOverstop,
 }) {
   if (detectorResult.runnerFailure) {
     return `${nowIso} RUNNER_FAILURE message=${detectorResult.message}`;
@@ -2668,6 +2685,10 @@ export function buildLogLine({
     // HYK-406-usage-watch-1: 이 세그먼트도 지금 이 시점의 맨 끝이다 -- 앞선 모든
     // 세그먼트의 필드·순서·값은 이 라운드가 손대지 않았다.
     usageThresholdLogSegment(usageThreshold),
+    // HYK-395-overstop-wire-1: 이 세그먼트는 anchor-seal «앞»에 붙는다 -- anchor-seal 구간이
+    // 줄의 맨 끝이라는 기존 약속(anchor-seal.test.mjs: 봉인을 켠 줄 = 끈 줄 + anchor-seal 구간)을
+    // 지킨다. 앞선 모든 세그먼트의 필드·순서·값은 이 라운드가 손대지 않았다. 입력이 없으면 null.
+    idleOverstopLogSegment(idleOverstop),
     // HYK-255-s1-anchor-seal-1: 이 세그먼트도 지금 이 시점의 맨 끝이다 -- 앞선 모든
     // 세그먼트의 필드·순서·값은 이 라운드가 손대지 않았다. opt-in 이 아니면 null.
     anchorSealLogSegment(anchorSeal),
@@ -6632,10 +6653,11 @@ function finalizeWatchOnceCycle({
   // 그대로 싣는다(seatEscalation과 동일한 "결과를 직접 단언할 수 있게
   // 노출" 원칙).
   memoryReopen,
-  // HYK-406-usage-watch-1: 사용량 임계 단계 결과(opt-in 아니면 undefined).
-  usageThreshold,
-  // HYK-255-s1-anchor-seal-1: 봉인 단계 결과(opt-in 아니면 undefined).
-  anchorSeal,
+  // «로그 줄 조립 전» 늦은 단계 결과 묶음(이름 · 값 무변 -- 줄 조립 인자 · 반환 객체에 그대로
+  // 펼쳐진다): usageThreshold(HYK-406 · opt-in 아니면 undefined) · anchorSeal(HYK-255-s1 ·
+  // opt-in 아니면 undefined) · idleOverstop(HYK-395-overstop-wire-1 · 매 회차 항상 있다).
+  // 묶은 이유 = 이 함수가 max-lines-per-function(80) 상한 안에 머물게 하려는 것뿐이다.
+  lateSteps,
 }) {
   const nowIso = new Date(now).toISOString();
   const logPath = path.join(watchDir, "watch.log");
@@ -6652,8 +6674,7 @@ function finalizeWatchOnceCycle({
     resourceResidueResult,
     seatEscalation,
     memoryReopen,
-    usageThreshold,
-    anchorSeal,
+    ...lateSteps,
   });
   writeCycleLogAndAliveRecord({
     readFn,
@@ -6689,8 +6710,7 @@ function finalizeWatchOnceCycle({
     resourceResidueResult,
     seatEscalation,
     memoryReopen,
-    usageThreshold,
-    anchorSeal,
+    lateSteps,
   });
 }
 
@@ -6718,8 +6738,7 @@ function finalizeWatchOnceTail({
   resourceResidueResult,
   seatEscalation,
   memoryReopen,
-  usageThreshold,
-  anchorSeal,
+  lateSteps,
 }) {
   const reachResult = runReachStep({
     notifyDir,
@@ -6756,8 +6775,7 @@ function finalizeWatchOnceTail({
     resourceResidueResult,
     seatEscalation,
     memoryReopen,
-    usageThreshold,
-    anchorSeal,
+    ...lateSteps,
   };
 }
 
@@ -6785,6 +6803,10 @@ function computePreLogDedupeSteps({
   usageThreshold,
   notifyDir,
   now,
+  // HYK-395-overstop-wire-1: 원장 경로(sweep 이 이미 쓰는 것 · 없으면 관제실 루트에서 유도)
+  // + 설정 파일 경로 재정의(시험 전용 · 없으면 저장소 안 기본 파일).
+  admissionSweep,
+  idleOverstopConfigPath,
 }) {
   const escalationDedupe = runEscalationDedupeStep({
     scopes: detectorResult.escalationScopes,
@@ -6848,12 +6870,22 @@ function computePreLogDedupeSteps({
     mkdirFn,
     existsFn,
   });
+  // HYK-395-overstop-wire-1: 유휴 정지 과잉 단계도 «로그 줄 조립 전» -- 결과가 watch.log
+  // 한 줄의 `overstop_*` 조각이 되어야 한다. 읽기 전용 · 던지지 않음 · 감지기 결과 무접촉.
+  const idleOverstop = runIdleOverstopOnce({
+    watchDir,
+    now,
+    readFn,
+    ledgerPath: admissionSweep?.ledgerPath ?? null,
+    ...(idleOverstopConfigPath ? { configPath: idleOverstopConfigPath } : {}),
+  });
   return {
     escalationDedupe,
     unconsumedVanish,
     seatEscalation,
     memoryReopen,
     usageThresholdResult,
+    idleOverstop,
   };
 }
 
@@ -7048,6 +7080,7 @@ function runWatchOnceCore(params) {
     seatEscalation,
     memoryReopen,
     usageThresholdResult,
+    idleOverstop,
   } = computePreLogDedupeSteps({
     // HYK-406-usage-watch-1: 이 단계가 읽는 입력(seatEscalationExecFn ·
     // memoryReopen*Fn · usageThreshold · notifyDir · now · fs 함수들)은 전부
@@ -7100,8 +7133,11 @@ function runWatchOnceCore(params) {
     resourceResidueResult,
     seatEscalation,
     memoryReopen,
-    usageThreshold: usageThresholdResult,
-    anchorSeal: anchorSealResult,
+    lateSteps: {
+      usageThreshold: usageThresholdResult,
+      anchorSeal: anchorSealResult,
+      idleOverstop,
+    },
   });
 }
 
@@ -7171,6 +7207,9 @@ export function runWatchOnce({
   // 기존 시험 회귀 0 · watch.log 줄 바이트 동일). 기본값 `= null` 을 쓰지 않는 것은
   // eslint complexity 상한(12) 때문이다 -- runAnchorSealStep 이 isPlainObject 로 거른다.
   anchorSeal,
+  // HYK-395-overstop-wire-1: 설정 파일 경로 재정의(시험 전용). 안 주면 저장소 안
+  // scripts/supervisor/idle-overstop-config.json -- 문턱의 «한 곳».
+  idleOverstopConfigPath,
 }) {
   const fsFns = resolveWatchOnceFsFns({
     readFn,
@@ -7205,6 +7244,7 @@ export function runWatchOnce({
     memoryReopenSleepFn,
     usageThreshold,
     anchorSeal,
+    idleOverstopConfigPath,
   });
 }
 

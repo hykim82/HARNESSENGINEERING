@@ -39,6 +39,9 @@
 // 재료는 escalation-state.mjs가 정본으로 갖고 있는 상태 이름을 그대로
 // 쓴다(재구현 금지 -- 이 파일이 "wake" 문자열을 새로 만들지 않는다).
 import { COORD_STATE, HUMAN_WAKE_STATES } from "../relay/escalation-state.mjs";
+// HYK-395-overstop-wire-1 -- overstop 축의 «열린 이유» 문면은 판정 코어가 정본으로 갖고 있는
+// 토큰 -> 말 대응을 그대로 쓴다(여기서 문장을 새로 짓지 않는다 · 순수 모듈 하나만 import).
+import { OVERSTOP_OPEN_CAUSE_LABEL } from "./idle-overstop-core.mjs";
 
 // ---- 축 정의 ----
 // prefix: watch.log 한 줄의 필드 접두사(watch-run.mjs의 axisLogSegment와
@@ -278,6 +281,22 @@ export const AXES = Object.freeze([
     badVerdicts: Object.freeze(["STALLED", "UNDECIDABLE"]),
     badStatuses: Object.freeze([]),
   }),
+  // HYK-395-overstop-wire-1 (coder-task.md §2 product_scope ⑸, 책임자 판정 #20261201-0540b)
+  // -- «유휴 정지 과잉» 축. §4 요건3과 같은 이유로 예외가 하나 더 생긴다: 이 AXES 는 닫힌
+  // 배열이고 여기 등록된 축의 verdict/status 만 «열린 이상» 으로 분류돼 받는함(reach-notify-*.md)
+  // 과 아침 보고에 도달한다 -- 등록하지 않으면 watch.log(overstop_*)까지만 가고 사람에게
+  // 안 간다(1-B 가 금지하는 «로그에만» 실패 형태).
+  // badVerdicts = OVERSTOP(활성 0 이 N 시간 넘게 이어졌는데 유효 사유도 허용된 기계 정지도 없음).
+  // badStatuses = UNDECIDABLE(원장 · 설정을 못 읽음 -- 측정 불가 절로 간다 · 이상으로 접지
+  // 않는다). ⛔IDLE_JUSTIFIED(정당 유휴)는 어느 쪽에도 넣지 않는다: «길다» 표지(정당 유휴가
+  // 문턱을 넘음)는 아침 보고에 줄만 붙고 통지도 열림도 아니다(formatLongJustifiedSection).
+  Object.freeze({
+    key: "overstop",
+    prefix: "overstop",
+    label: "유휴 정지 과잉(레인 0 · 유효 사유 없음)",
+    badVerdicts: Object.freeze(["OVERSTOP"]),
+    badStatuses: Object.freeze(["UNDECIDABLE"]),
+  }),
 ]);
 
 // HYK-191-reach-1 실측 수리: 4축 필드(seat_*/idle_*/start_*/unconsumed_*)가
@@ -319,6 +338,44 @@ function seatIdentityField(axis, fields) {
   return axis.key === "seat" ? (fields.seat_detail ?? null) : null;
 }
 
+// HYK-395-overstop-wire-1: overstop 축만 «열린 이유» 한 줄(identity) · 측정 불가 사유
+// (reasonDetail) · «길다» 표지를 로그 조각(overstop_open / overstop_reason / overstop_config /
+// overstop_long / overstop_lane0_h)에서 받는다. 다른 축은 이 칸이 항상 없다(표시 무변경).
+function openCauseLine(token) {
+  if (typeof token !== "string" || token === "NONE") return null;
+  const labels = token
+    .split(",")
+    .filter((t) => Object.hasOwn(OVERSTOP_OPEN_CAUSE_LABEL, t))
+    .map((t) => OVERSTOP_OPEN_CAUSE_LABEL[t]);
+  return labels.length > 0 ? `열린 이유: ${labels.join(" · ")}` : null;
+}
+
+function overstopMeasurementReason(fields) {
+  if (fields.overstop_status !== "UNDECIDABLE") return null;
+  const reason = fields.overstop_reason ?? "UNKNOWN";
+  const config = fields.overstop_config;
+  return config && config !== "OK" ? `${reason}(${config})` : reason;
+}
+
+function overstopExtras(fields) {
+  const lane0 = Number(fields.overstop_lane0_h);
+  return {
+    identity:
+      fields.overstop_verdict === "OVERSTOP"
+        ? openCauseLine(fields.overstop_open)
+        : null,
+    reasonDetail: overstopMeasurementReason(fields),
+    longJustified:
+      fields.overstop_verdict === "IDLE_JUSTIFIED" &&
+      fields.overstop_long === "1",
+    lane0Hours: Number.isFinite(lane0) ? lane0 : null,
+  };
+}
+
+function axisExtraFields(axis, fields) {
+  return axis.key === "overstop" ? overstopExtras(fields) : {};
+}
+
 function buildAxesFromFields(fields, topLevelVerdict, topLevelReasonCode) {
   const axes = {};
   for (const axis of AXES) {
@@ -356,6 +413,7 @@ function buildAxesFromFields(fields, topLevelVerdict, topLevelReasonCode) {
       // 있지만, 이 라운드는 "seat 축 항목"만 범위라 그 필드들은 건드리지
       // 않는다(product_scope 밖, 그 축들의 판정·표시는 무변경).
       identity: seatIdentityField(axis, fields),
+      ...axisExtraFields(axis, fields),
     };
   }
   return axes;
@@ -577,6 +635,22 @@ function formatOpenAnomaliesSection(openAnomalies) {
   return lines;
 }
 
+// HYK-395-overstop-wire-1 (판정 #20261201-0540b 2) -- «길다» 표지. 정당 유휴(유효 사유 또는
+// 허용된 기계 정지)가 문턱을 넘었으면 아침 보고에 줄 하나만 붙는다. ⛔열린 이상이 아니다 ·
+// 통지 0(AXES 의 badVerdicts 에 IDLE_JUSTIFIED 가 없다) · 로그의 «가장 최근 줄»만 본다
+// (지금도 길다인가). 표지가 없으면 보고문은 한 글자도 달라지지 않는다.
+function formatLongJustifiedSection(entries) {
+  const latest = entries.length > 0 ? entries[entries.length - 1] : null;
+  const overstop = latest ? latest.axes.overstop : null;
+  if (!overstop || overstop.longJustified !== true) return [];
+  const hours =
+    overstop.lane0Hours === null ? "" : `${overstop.lane0Hours}시간째 `;
+  return [
+    "## 길게 이어진 정당 유휴(표지 · 이상 아님)",
+    `- 하네스 레인 0 이 ${hours}정당한 유휴(유효한 정지 사유 또는 허용된 기계 정지)로 «길다» 문턱을 넘겼습니다 -- 열린 이상이 아니며 통지하지 않습니다. 계속 서 있어도 되는지 한 번 확인하십시오.`,
+  ];
+}
+
 // HYK-265-observe-split-1 (coder-task.md §4 완료조건1·2) -- «측정 불가
 // (수집 실패)» 절. 사유(reasonDetail, 있으면)를 함께 찍는다 -- ⛔조용히
 // 만들지 않는다(§2 실측 배경 "판정 불가를 조용함으로 접지 않는다"의
@@ -638,6 +712,11 @@ export function formatMorningReport({
   lines.push("");
   lines.push(...formatOpenAnomaliesSection(openAnomalies));
   lines.push("");
+  const longJustified = formatLongJustifiedSection(entries);
+  if (longJustified.length > 0) {
+    lines.push(...longJustified);
+    lines.push("");
+  }
   lines.push(...formatOpenMeasurementFailuresSection(openMeasurementFailures));
   lines.push("");
   lines.push(...formatRecentSummarySection(entries, summary));

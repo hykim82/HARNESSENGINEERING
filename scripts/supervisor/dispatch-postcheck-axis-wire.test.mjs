@@ -75,7 +75,27 @@ test("§4 요건3 end-to-end: runWatchOnce with a RECORD_MISSING postcheck axis 
 });
 
 test("§3-2 zero false positives: runWatchOnce with a CONFIRMED postcheck axis (normal delivery) writes NO notice file", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-watch-ok-"));
+  // HYK-395-overstop-wire-1: 이 회차 함수는 이제 유휴 정지 과잉 축도 읽는다 -- 부모 폴더(관제실
+  // 루트 흉내)에 활성 예약 1건짜리 합성 원장을 두어 그 축이 정상(NOT_IDLE)이게 한다. 단언은 그대로다.
+  const root = fs.mkdtempSync(path.join(tmpdir(), "hyk212-root-ok-"));
+  const watchDir = path.join(root, "watch");
+  fs.writeFileSync(
+    path.join(root, "admission-ledger.json"),
+    JSON.stringify({
+      schema_version: "admission-ledger/v1",
+      epoch: "2026-08-01T00:00:00.000Z",
+      reservations: {
+        live: {
+          status: "ACTIVE",
+          role: null,
+          seat_key: null,
+          admitted_at: "2026-08-09T11:00:00.000Z",
+          completed_at: null,
+          suspect_at: null,
+        },
+      },
+    }),
+  );
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-notify-ok-"));
   try {
     const execFn = () =>
@@ -102,7 +122,7 @@ test("§3-2 zero false positives: runWatchOnce with a CONFIRMED postcheck axis (
       .filter((f) => f.startsWith("reach-notify-"));
     assert.equal(noticeFiles.length, 0);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
