@@ -85,7 +85,12 @@ function line(overrides) {
     chainVerdict,
     bindingStatus,
     bindingVerdict,
+    // HYK-395-overstop-wire-1: 선택 칸 -- 안 주면 줄이 한 글자도 달라지지 않는다.
+    overstopVerdict,
   } = { ...LINE_DEFAULTS, ...overrides };
+  const overstopSuffix = overstopVerdict
+    ? ` overstop_status=JUDGED overstop_verdict=${overstopVerdict}`
+    : "";
   return (
     `${ts} exit=0 verdict=${verdict} reason=${reason} ` +
     `seat_status=${seatStatus} seat_verdict=${seatVerdict} seat_worst_count=NONE seat_worktrees=4 ` +
@@ -96,7 +101,8 @@ function line(overrides) {
     `escalation_status=${escalationStatus} escalation_verdict=${escalationVerdict} escalation_worst_count=NONE escalation_worktrees=1 ` +
     `postcheck_status=${postcheckStatus} postcheck_verdict=${postcheckVerdict} postcheck_worst_count=NONE postcheck_worktrees=1 ` +
     `chain_status=${chainStatus} chain_verdict=${chainVerdict} chain_worst_count=NONE chain_worktrees=1 ` +
-    `binding_status=${bindingStatus} binding_verdict=${bindingVerdict} binding_worst_count=NONE binding_worktrees=1`
+    `binding_status=${bindingStatus} binding_verdict=${bindingVerdict} binding_worst_count=NONE binding_worktrees=1` +
+    overstopSuffix
   );
 }
 
@@ -355,7 +361,9 @@ test("computeRecentSummary counts anomalous samples within the window, distinct 
 // `verdict=` field (see reach-report-core.mjs AXES comment) -- so this
 // fixture must set `verdict: "STALLED"` for the new axis to also be
 // among the "all N badVerdict axes" it asserts (8 -> 9 with pledge added).
-test("all 9 badVerdict axes are independently tracked in computeOpenAnomalies (one axis bad does not mask another); cap(badStatuses-only) goes to computeOpenMeasurementFailures instead (2/2)", () => {
+// HYK-395-overstop-wire-1: 9 -> 10 with overstop added (fixture sets
+// `overstopVerdict: "OVERSTOP"`; the expected key list is still derived from AXES).
+test("all 10 badVerdict axes are independently tracked in computeOpenAnomalies (one axis bad does not mask another); cap(badStatuses-only) goes to computeOpenMeasurementFailures instead (2/2)", () => {
   const t0 = Date.parse("2026-08-05T00:00:00.000Z");
   const entries = parseWatchLog(
     line({
@@ -379,6 +387,7 @@ test("all 9 badVerdict axes are independently tracked in computeOpenAnomalies (o
       chainVerdict: "TAMPER_DETECTED",
       bindingStatus: "JUDGED",
       bindingVerdict: "MISMATCH",
+      overstopVerdict: "OVERSTOP",
     }),
   ).entries;
   const open = computeOpenAnomalies(entries, t0);

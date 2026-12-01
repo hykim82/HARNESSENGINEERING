@@ -249,8 +249,14 @@ function lastLogLine(w) {
 const BASE_LINE_TEMPLATE =
   "2026-11-19T01:00:00.000Z exit=0 verdict=PROGRESSING reason=OK seat_status=NONE seat_verdict=NONE seat_worst_count=NONE seat_worktrees=NONE idle_status=NONE idle_verdict=NONE idle_worst_count=NONE idle_worktrees=NONE start_status=NONE start_verdict=NONE start_worst_count=NONE start_worktrees=NONE unconsumed_status=NONE unconsumed_verdict=NONE unconsumed_worst_count=NONE unconsumed_worktrees=NONE cap_status=OK cap_verdict=DECIDED cap_value=2 cap_source=@@CAP@@ escalation_status=NONE escalation_verdict=NONE escalation_worst_count=NONE escalation_worktrees=NONE postcheck_status=NONE postcheck_verdict=NONE postcheck_worst_count=NONE postcheck_worktrees=NONE chain_status=NONE chain_verdict=NONE chain_worst_count=NONE chain_worktrees=NONE binding_status=NONE binding_verdict=NONE binding_worst_count=NONE binding_worktrees=NONE blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness/aborts memory_reopen_sent=false memory_reopen_reason=MEMORY_REOPEN_STATE_MISSING";
 
+// HYK-395-overstop-wire-1: 회차 함수는 이제 «봉인 구간 앞» 줄 끝에 overstop_* 조각을 한 벌 붙인다
+// (위 base 원문은 한 글자도 안 바뀌었고 그 뒤에 이 꼬리가 붙을 뿐이다). 이 세계의 부모 폴더에는
+// 원장이 없으므로 조각은 «원장 못 읽음(LEDGER_UNREADABLE)» 모양이다 -- 손으로 쓴 원문.
+const OVERSTOP_TAIL =
+  " overstop_status=UNDECIDABLE overstop_verdict=UNDECIDABLE overstop_lane0_h=none overstop_threshold_h=4 overstop_reason=LEDGER_UNREADABLE overstop_reasons=valid:0,expired:0,legacy:0,scope_other:0,bad_kind:0,cap_exceeded:0 overstop_open=NONE overstop_long=0 overstop_config=OK";
+
 function baseLine(w) {
-  return BASE_LINE_TEMPLATE.replace("@@CAP@@", w.capPath);
+  return BASE_LINE_TEMPLATE.replace("@@CAP@@", w.capPath) + OVERSTOP_TAIL;
 }
 
 // ⑴ 칸의 «줄 전체 비교» 는 이 저장소 체크아웃의 `.harness/aborts` 에 기대면 안 된다(5R 실측:

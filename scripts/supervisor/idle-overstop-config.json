@@ -1,0 +1,23 @@
+{
+  "_comment": "HYK-395 S2 -- 유휴 정지 과잉 판정의 문턱이 사는 «한 곳». 값은 책임자 판정 #20261201-0540b(N 4h · 사유 기한 상한 24/12/168h · 정당 유휴 72h) + 상신 0817 (가) 판정(기계 정지 허용 목록 9종 · 상태 파일 낡음 상한 = PHYSICAL 12h). 코드에는 이 값의 기본값이 없다: 이 파일이 없거나 키가 빠지거나 값이 양의 유한수가 아니면 판정은 UNDECIDABLE 이다. 값을 바꾸는 코드 경로 0 -- 바꾸려면 책임자 판정 뒤 이 파일을 고친다.",
+  "thresholdHours": 4,
+  "recheckCapHours": {
+    "RULE_LIMIT": 24,
+    "PHYSICAL": 12,
+    "HARDSTOP_OR_HANYONG": 168
+  },
+  "longJustifiedHours": 72,
+  "_machineStopMaxAge_comment": "기계 정지 상태 파일(memory-gate-state.json)의 낡음 상한은 별도 칸이 아니라 recheckCapHours.PHYSICAL 을 그대로 읽는다(상신 0817 답 2: 새 문턱이 아니라 PHYSICAL 상한 12h 를 다시 쓴 것). 별도 칸을 두지 않으므로 두 값이 어긋날 수 없다.",
+  "machineStopVerdicts": [
+    "CLOSED_BELOW_THRESHOLD",
+    "CLOSED_UNSTABLE",
+    "CLOSED_VMMEM_RESIDENT",
+    "CLOSED_STEP2_BELOW_LINE",
+    "CLOSED_STEP2_VMMEM_RESIDENT",
+    "CLOSED_STEP4B_BELOW_LINE",
+    "CLOSED_STEP4B_VMMEM_RESIDENT",
+    "CLOSED_WK_FOLD",
+    "CLOSED_GAME_MODE_RUNNER_AXIS"
+  ],
+  "machineStopDenied": ["CLOSED_ENGINE_PROFILE_UNRESOLVED"]
+}
