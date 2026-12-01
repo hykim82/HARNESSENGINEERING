@@ -1040,6 +1040,17 @@ const OWN_TEST_FILE_SUFFIXES = [
   // unconsumed-*.test.mjs entries above): this file imports no orca-
   // adapter.mjs symbol.
   "hyk464-idle-stop-reason.test.mjs",
+  // HYK-506-reason-expiry-2: hyk506-seat-idle-reason-expiry.test.mjs is the
+  // same shape once more -- it drives the seat-idle judgment export
+  // (judgeSeatIdleAcrossWorktrees) and runWatchOnce directly (same
+  // read-only production entry points as hyk464-idle-stop-reason.test.mjs
+  // above) to pin that an expired or kind-less stop reason no longer parks
+  // a worktree while an in-date reason still does. Excluded on the
+  // identical "own .test.mjs" basis. (The 1R commit missed this line, so
+  // the static guard above went red on this very file.) No eslint.config.mjs
+  // counterpart is needed here (same reason as the unconsumed-*.test.mjs
+  // entries above): this file imports no orca-adapter.mjs symbol.
+  "hyk506-seat-idle-reason-expiry.test.mjs",
 ];
 
 function findOrchStallDetectImporters(root) {
