@@ -720,6 +720,28 @@ test("단계 자신이 던져도 회차는 살아 있다 -> UNDECIDABLE 조각(S
   }
 });
 
+test("회차 함수의 설정 경로 재정의(시험 전용 인자)가 결선까지 닿는다 -> 없는 설정이면 조각이 CONFIG_FILE_MISSING · 측정 불가 통지 사유에도 실린다", () => {
+  const env = makeEnv();
+  try {
+    writeIdleLedger(env, 5 * H);
+    const r = round(env, NOW, {
+      idleOverstopConfigPath: join(env.root, "no-such-config.json"),
+    });
+    assert.equal(r.idleOverstop.result.reason, "THRESHOLD_NOT_RULED");
+    assert.match(
+      fragmentOf(r.line),
+      /^overstop_status=UNDECIDABLE overstop_verdict=UNDECIDABLE overstop_lane0_h=none overstop_threshold_h=none overstop_reason=THRESHOLD_NOT_RULED .* overstop_config=CONFIG_FILE_MISSING$/,
+    );
+    assert.equal(notices(env).length, 1);
+    assert.match(
+      noticeText(env, notices(env)[0]),
+      /사유: THRESHOLD_NOT_RULED\(CONFIG_FILE_MISSING\)/,
+    );
+  } finally {
+    cleanup(env);
+  }
+});
+
 // ── 6. 정지 사유 · 기계 정지(회차 단위 · 열린 이유 문면) ────────────────
 
 test("정지 사유 파일이 깨졌으면 정당으로 접히지 않는다 -> OVERSTOP · 열린 이유 = 사유 파일을 읽지 못함", () => {
