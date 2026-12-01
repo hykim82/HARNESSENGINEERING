@@ -60,6 +60,22 @@ function idleLedger(lastCompletedAgoMs = 5 * H) {
   });
 }
 
+// 시험 전용 값(모듈은 기본값을 갖지 않는다). 허용 목록 9종 = 책임자 판정 0817 B-9 의 손 값 ·
+// 낡음 상한 = PHYSICAL 12h · 길다 = 72h.
+const ALLOWED = Object.freeze([
+  "CLOSED_BELOW_THRESHOLD",
+  "CLOSED_UNSTABLE",
+  "CLOSED_VMMEM_RESIDENT",
+  "CLOSED_STEP2_BELOW_LINE",
+  "CLOSED_STEP2_VMMEM_RESIDENT",
+  "CLOSED_STEP4B_BELOW_LINE",
+  "CLOSED_STEP4B_VMMEM_RESIDENT",
+  "CLOSED_WK_FOLD",
+  "CLOSED_GAME_MODE_RUNNER_AXIS",
+]);
+const MAX_AGE = 12 * H;
+const LONG = 72 * H;
+
 function args(over = {}) {
   return {
     ledgerText: idleLedger(),
@@ -68,6 +84,9 @@ function args(over = {}) {
     nowMs: NOW,
     thresholdMs: N,
     recheckCapMs: CAPS,
+    longJustifiedMs: LONG,
+    machineStopVerdicts: ALLOWED,
+    machineStopMaxAgeMs: MAX_AGE,
     ...over,
   };
 }
@@ -87,14 +106,26 @@ function reason(over = {}) {
 }
 
 const reasonsOf = (...list) => JSON.stringify({ reasons: list });
+// 기본 `at` = now 1분 전(신선) · 시험이 `at` 을 지우려면 undefined 를 넘긴다.
 const stateOf = (over = {}) =>
   JSON.stringify({
     schema: "memory-gate-state/v1",
     status: "open",
     verdict: "OPEN_SEAT_LAUNCHED",
+    at: iso(NOW - 60_000),
     dry_run: false,
     ...over,
   });
+// 허용 목록 안 닫힘(신선).
+const closedState = (over = {}) =>
+  stateOf({ status: "closed", verdict: "CLOSED_BELOW_THRESHOLD", ...over });
+
+const NO_MACHINE_STOP = {
+  stopped: false,
+  verdict: null,
+  ageMs: null,
+  notStopCause: null,
+};
 
 function zeroReasons() {
   return {
@@ -123,9 +154,12 @@ test("계약: export 이름 · 판정 결과 키 집합이 고정이고 기본�
   const r = judgeIdleOverstop(args());
   assert.deepEqual(Object.keys(r).sort(), [
     "activeCount",
+    "justifiedMs",
     "lane0Ms",
     "lane0StartMs",
+    "longJustified",
     "machineStop",
+    "openCauses",
     "reason",
     "reasons",
     "reasonsStatus",
@@ -137,8 +171,10 @@ test("계약: export 이름 · 판정 결과 키 집합이 고정이고 기본�
     Object.keys(zeroReasons()).sort(),
   );
   assert.deepEqual(Object.keys(r.machineStop).sort(), [
-    "memoryClosed",
-    "wkFold",
+    "ageMs",
+    "notStopCause",
+    "stopped",
+    "verdict",
   ]);
 });
 
@@ -154,7 +190,10 @@ test("OVERSTOP: 활성 0 · 마지막 완료 now-5h · 정지 사유 없음(파�
   assert.equal(r.lane0Ms, 5 * H);
   assert.equal(r.reasonsStatus, "ABSENT");
   assert.deepEqual(r.reasons, zeroReasons());
-  assert.deepEqual(r.machineStop, { memoryClosed: false, wkFold: false });
+  assert.deepEqual(r.machineStop, NO_MACHINE_STOP);
+  assert.deepEqual(r.openCauses, ["NO_REASON_RECORDED"]);
+  assert.equal(r.justifiedMs, null);
+  assert.equal(r.longJustified, false);
 });
 
 test("OVERSTOP: 옛 형식 사유(kind 없음 · ORCH126-handoff-337merge-wait 모양) 는 막지 못한다 -> legacy", () => {
@@ -401,80 +440,175 @@ test("IDLE_JUSTIFIED: 표지 4(HARDSTOP · HANYONG scope * · PHYSICAL · RULE_L
   }
 });
 
-test("IDLE_JUSTIFIED: 기계 정지 2(메모리 닫힘 · wk 접기) 는 사유 파일 기입 없이 유효", () => {
-  const closed = judgeIdleOverstop(
+test("IDLE_JUSTIFIED: 허용 목록 9종 각각 «닫힘 · 신선한 at» 이면 사유 파일 기입 없이 정당(손으로 센 9개)", () => {
+  assert.equal(ALLOWED.length, 9);
+  for (const name of ALLOWED) {
+    const r = judgeIdleOverstop(
+      args({
+        memoryGateStateText: stateOf({ status: "closed", verdict: name }),
+      }),
+    );
+    assert.equal(r.verdict, "IDLE_JUSTIFIED", name);
+    assert.equal(r.reason, "MACHINE_STOP", name);
+    assert.equal(r.reasonsStatus, "ABSENT", name);
+    assert.deepEqual(
+      r.machineStop,
+      { stopped: true, verdict: name, ageMs: 60_000, notStopCause: null },
+      name,
+    );
+    assert.deepEqual(r.openCauses, [], name);
+  }
+});
+
+test("CLOSED_ENGINE_PROFILE_UNRESOLVED 는 닫힘이어도 정당이 아니다(고칠 수 있는 고장) -> OVERSTOP · 허용 목록 밖 닫힘", () => {
+  const r = judgeIdleOverstop(
     args({
       memoryGateStateText: stateOf({
         status: "closed",
-        verdict: "CLOSED_BELOW_THRESHOLD",
+        verdict: "CLOSED_ENGINE_PROFILE_UNRESOLVED",
       }),
     }),
   );
-  assert.equal(closed.verdict, "IDLE_JUSTIFIED");
-  assert.equal(closed.reason, "MACHINE_STOP");
-  assert.equal(closed.reasonsStatus, "ABSENT");
-  assert.deepEqual(closed.machineStop, { memoryClosed: true, wkFold: false });
-
-  const fold = judgeIdleOverstop(
-    args({
-      memoryGateStateText: stateOf({
-        status: "closed",
-        verdict: "CLOSED_WK_FOLD",
-      }),
-    }),
-  );
-  assert.equal(fold.verdict, "IDLE_JUSTIFIED");
-  assert.deepEqual(fold.machineStop, { memoryClosed: true, wkFold: true });
-
-  // wk 접기 판정 이름만 있고 status 가 다른 모양도 기계 정지로 읽는다(둘 중 하나면 유효).
-  const verdictOnly = judgeIdleOverstop(
-    args({
-      memoryGateStateText: stateOf({
-        status: "open",
-        verdict: "CLOSED_WK_FOLD",
-      }),
-    }),
-  );
-  assert.equal(verdictOnly.verdict, "IDLE_JUSTIFIED");
-  assert.deepEqual(verdictOnly.machineStop, {
-    memoryClosed: false,
-    wkFold: true,
+  assert.equal(r.verdict, "OVERSTOP");
+  assert.deepEqual(r.machineStop, {
+    stopped: false,
+    verdict: "CLOSED_ENGINE_PROFILE_UNRESOLVED",
+    ageMs: null,
+    notStopCause: "CLOSED_NOT_ALLOWED",
   });
+  assert.deepEqual(r.openCauses, ["NO_REASON_RECORDED", "CLOSED_NOT_ALLOWED"]);
+});
+
+test("목록 밖 임의 이름(미래에 생길 닫힘 이름 · 대소문자 다름 · verdict 없음)은 정당이 아니다", () => {
+  for (const verdict of [
+    "CLOSED_SOMETHING_NEW",
+    "closed_below_threshold",
+    "OPEN_SEAT_LAUNCHED",
+    "",
+    undefined,
+    7,
+  ]) {
+    const r = judgeIdleOverstop(
+      args({ memoryGateStateText: stateOf({ status: "closed", verdict }) }),
+    );
+    assert.equal(r.verdict, "OVERSTOP", String(verdict));
+    assert.equal(r.machineStop.stopped, false, String(verdict));
+    assert.equal(
+      r.machineStop.notStopCause,
+      "CLOSED_NOT_ALLOWED",
+      String(verdict),
+    );
+  }
+});
+
+test("낡음 경계: at 이 정확히 12h 전이면 신선(정당) · 12h+1ms 면 낡음 -> OVERSTOP · STATE_STALE", () => {
+  const fresh = judgeIdleOverstop(
+    args({ memoryGateStateText: closedState({ at: iso(NOW - MAX_AGE) }) }),
+  );
+  assert.equal(fresh.verdict, "IDLE_JUSTIFIED");
+  assert.equal(fresh.machineStop.ageMs, MAX_AGE);
+  const stale = judgeIdleOverstop(
+    args({
+      memoryGateStateText: closedState({ at: iso(NOW - MAX_AGE - 1) }),
+    }),
+  );
+  assert.equal(stale.verdict, "OVERSTOP");
+  assert.equal(stale.machineStop.stopped, false);
+  assert.equal(stale.machineStop.notStopCause, "STATE_STALE");
+  assert.equal(stale.machineStop.ageMs, MAX_AGE + 1);
+  assert.deepEqual(stale.openCauses, ["NO_REASON_RECORDED", "STATE_STALE"]);
+});
+
+test("at 이 없거나(칸 없음 · null) 읽히지 않으면(ISO 아님 · 시간대 없음 · 숫자) 정당이 아니다 -> 각각 사유 토큰", () => {
+  for (const at of [undefined, null]) {
+    const r = judgeIdleOverstop(
+      args({ memoryGateStateText: closedState({ at }) }),
+    );
+    assert.equal(r.verdict, "OVERSTOP", String(at));
+    assert.equal(r.machineStop.notStopCause, "STATE_AT_MISSING", String(at));
+  }
+  for (const at of ["어제", "2026-11-30T23:59:00", 1764547140000, {}, ""]) {
+    const r = judgeIdleOverstop(
+      args({ memoryGateStateText: closedState({ at }) }),
+    );
+    assert.equal(r.verdict, "OVERSTOP", String(at));
+    assert.equal(r.machineStop.notStopCause, "STATE_AT_UNREADABLE", String(at));
+  }
+});
+
+test("at 이 미래: 낡음 상한 이내(회차 시작 뒤 게이트가 쓴 몇 초)는 신선 · 상한을 넘는 미래는 시계 고장이라 정당이 아니다", () => {
+  const near = judgeIdleOverstop(
+    args({ memoryGateStateText: closedState({ at: iso(NOW + 5_000) }) }),
+  );
+  assert.equal(near.verdict, "IDLE_JUSTIFIED");
+  assert.equal(near.machineStop.ageMs, -5_000);
+  const far = judgeIdleOverstop(
+    args({
+      memoryGateStateText: closedState({ at: iso(NOW + MAX_AGE + 1) }),
+    }),
+  );
+  assert.equal(far.verdict, "OVERSTOP");
+  assert.equal(far.machineStop.notStopCause, "STATE_AT_FUTURE");
+});
+
+test("KST 표기(+09:00)의 at 도 같은 순간으로 읽는다(실제 memory-gate 가 쓰는 모양)", () => {
+  // NOW = 2026-12-01T00:00:00Z = 2026-12-01T09:00:00+09:00 · 1분 전 = 08:59:00+09:00.
+  const r = judgeIdleOverstop(
+    args({
+      memoryGateStateText: closedState({ at: "2026-12-01T08:59:00+09:00" }),
+    }),
+  );
+  assert.equal(r.verdict, "IDLE_JUSTIFIED");
+  assert.equal(r.machineStop.ageMs, 60_000);
 });
 
 test("기계 정지 + 유효 사유가 같이 있으면 사유 토큰이 둘 다를 말한다", () => {
   const r = judgeIdleOverstop(
     args({
       reasonsText: reasonsOf(reason()),
-      memoryGateStateText: stateOf({ status: "closed" }),
+      memoryGateStateText: closedState(),
     }),
   );
   assert.equal(r.verdict, "IDLE_JUSTIFIED");
   assert.equal(r.reason, "VALID_REASON_AND_MACHINE_STOP");
 });
 
-test("메모리 상태가 열림 · deferred · dry_run 닫힘이면 기계 정지가 아니다(열리는 쪽)", () => {
+test("메모리 상태가 열림 · deferred 이면 기계 정지가 아니고 이유도 없다(닫힘이 아니다) · dry_run 닫힘은 STATE_DRY_RUN", () => {
   for (const text of [
     stateOf({ status: "open" }),
     stateOf({ status: "deferred", verdict: "DEFERRED_RUNNER_ON_OTHER_SEAT" }),
-    stateOf({
-      status: "closed",
-      verdict: "CLOSED_BELOW_THRESHOLD",
-      dry_run: true,
-    }),
+    // wk 접기 이름이어도 status 가 닫힘이 아니면 정당이 아니다(닫힘 상태일 때만).
+    stateOf({ status: "open", verdict: "CLOSED_WK_FOLD" }),
   ]) {
     const r = judgeIdleOverstop(args({ memoryGateStateText: text }));
     assert.equal(r.verdict, "OVERSTOP", text);
-    assert.deepEqual(r.machineStop, { memoryClosed: false, wkFold: false });
+    assert.equal(r.machineStop.stopped, false, text);
+    assert.equal(r.machineStop.notStopCause, null, text);
   }
+  const dry = judgeIdleOverstop(
+    args({ memoryGateStateText: closedState({ dry_run: true }) }),
+  );
+  assert.equal(dry.verdict, "OVERSTOP");
+  assert.equal(dry.machineStop.notStopCause, "STATE_DRY_RUN");
 });
 
-test("상태 파일이 깨졌으면 기계 정지가 아니다 -> OVERSTOP (JSON 아님 · 객체 아님 · 빈 문자열)", () => {
+test("상태 파일이 깨졌으면 기계 정지가 아니다 -> OVERSTOP · STATE_UNREADABLE (JSON 아님 · 객체 아님 · 빈 문자열)", () => {
   for (const text of ["{not json", "[]", "null", "42", ""]) {
     const r = judgeIdleOverstop(args({ memoryGateStateText: text }));
     assert.equal(r.verdict, "OVERSTOP", JSON.stringify(text));
-    assert.deepEqual(r.machineStop, { memoryClosed: false, wkFold: false });
+    assert.deepEqual(
+      r.machineStop,
+      { ...NO_MACHINE_STOP, notStopCause: "STATE_UNREADABLE" },
+      JSON.stringify(text),
+    );
   }
+});
+
+test("상태 파일이 없으면(null) 기계 정지가 아니고 이유 토큰도 없다", () => {
+  const r = judgeIdleOverstop(args({ memoryGateStateText: null }));
+  assert.equal(r.verdict, "OVERSTOP");
+  assert.deepEqual(r.machineStop, NO_MACHINE_STOP);
+  assert.deepEqual(r.openCauses, ["NO_REASON_RECORDED"]);
 });
 
 // ─── 3. 사유 파일이 깨졌을 때 ─────────────────────────────────────────────
@@ -502,7 +636,7 @@ test("사유 파일이 깨졌어도 기계 정지가 있으면 그 기계 정지
   const r = judgeIdleOverstop(
     args({
       reasonsText: "{not json",
-      memoryGateStateText: stateOf({ status: "closed" }),
+      memoryGateStateText: closedState(),
     }),
   );
   assert.equal(r.verdict, "IDLE_JUSTIFIED");
@@ -656,17 +790,22 @@ test("원장 손상 -> UNDECIDABLE (OVERSTOP 도 NOT_IDLE 도 아니다) · 사�
     args({
       ledgerText: "{not json",
       reasonsText: reasonsOf(reason()),
-      memoryGateStateText: stateOf({ status: "closed" }),
+      memoryGateStateText: closedState(),
     }),
   );
   assert.equal(r.verdict, "UNDECIDABLE");
 });
 
-test("문턱 누락 3종(thresholdMs · recheckCapMs 통째 · 종류별 상한 하나) -> UNDECIDABLE + THRESHOLD_NOT_RULED · 던지지 않는다", () => {
+test("문턱 누락 8종(thresholdMs · recheckCapMs 통째 · 종류별 상한 하나 · 길다 문턱 · 허용 목록 · 낡음 상한 · 허용 목록이 배열 아님 · 목록에 문자열 아닌 값) -> UNDECIDABLE + THRESHOLD_NOT_RULED · 던지지 않는다", () => {
   const missing = [
     { thresholdMs: undefined },
     { recheckCapMs: undefined },
     { recheckCapMs: { RULE_LIMIT: 24 * H, PHYSICAL: 12 * H } },
+    { longJustifiedMs: undefined },
+    { machineStopVerdicts: undefined },
+    { machineStopMaxAgeMs: undefined },
+    { machineStopVerdicts: "CLOSED_BELOW_THRESHOLD" },
+    { machineStopVerdicts: ["CLOSED_BELOW_THRESHOLD", 7] },
   ];
   for (const over of missing) {
     // 사유 · 기계 정지가 있어도 문턱이 없으면 판정하지 않는다.
@@ -674,7 +813,7 @@ test("문턱 누락 3종(thresholdMs · recheckCapMs 통째 · 종류별 상한 
       args({
         ...over,
         reasonsText: reasonsOf(reason()),
-        memoryGateStateText: stateOf({ status: "closed" }),
+        memoryGateStateText: closedState(),
       }),
     );
     assert.equal(r.status, "UNDECIDABLE", JSON.stringify(over));
@@ -747,17 +886,17 @@ test("로그 조각 표본 1(전체 문자열): OVERSTOP · 레인 0 5.0h · 임
   });
   assert.equal(
     line,
-    "overstop_status=JUDGED overstop_verdict=OVERSTOP overstop_lane0_h=5.0 overstop_threshold_h=4 overstop_reason=NO_VALID_REASON overstop_reasons=valid:0,expired:0,legacy:1,scope_other:0,bad_kind:0,cap_exceeded:0",
+    "overstop_status=JUDGED overstop_verdict=OVERSTOP overstop_lane0_h=5.0 overstop_threshold_h=4 overstop_reason=NO_VALID_REASON overstop_reasons=valid:0,expired:0,legacy:1,scope_other:0,bad_kind:0,cap_exceeded:0 overstop_open=REASON_INVALID overstop_long=0",
   );
 });
 
-test("로그 조각: IDLE_JUSTIFIED · UNDECIDABLE(THRESHOLD_NOT_RULED) 칸 값 · 공백 구분 6칸 · 값에 공백 0", () => {
+test("로그 조각: IDLE_JUSTIFIED · UNDECIDABLE(THRESHOLD_NOT_RULED) 칸 값 · 공백 구분 8칸 · 값에 공백 0", () => {
   const ok = args({ reasonsText: reasonsOf(reason()) });
   const okLine = formatOverstopLogFields(judgeIdleOverstop(ok), {
     thresholdMs: ok.thresholdMs,
   });
   const f = Object.fromEntries(okLine.split(" ").map((p) => p.split("=")));
-  assert.equal(okLine.split(" ").length, 6);
+  assert.equal(okLine.split(" ").length, 8);
   assert.equal(f.overstop_status, "JUDGED");
   assert.equal(f.overstop_verdict, "IDLE_JUSTIFIED");
   assert.equal(f.overstop_reason, "VALID_REASON");
@@ -765,16 +904,89 @@ test("로그 조각: IDLE_JUSTIFIED · UNDECIDABLE(THRESHOLD_NOT_RULED) 칸 값 
     f.overstop_reasons,
     "valid:1,expired:0,legacy:0,scope_other:0,bad_kind:0,cap_exceeded:0",
   );
+  assert.equal(f.overstop_open, "NONE");
+  assert.equal(f.overstop_long, "0");
 
   const un = judgeIdleOverstop(args({ thresholdMs: undefined }));
   const unLine = formatOverstopLogFields(un, {});
   const g = Object.fromEntries(unLine.split(" ").map((p) => p.split("=")));
-  assert.equal(unLine.split(" ").length, 6);
+  assert.equal(unLine.split(" ").length, 8);
   assert.equal(g.overstop_status, "UNDECIDABLE");
   assert.equal(g.overstop_verdict, "UNDECIDABLE");
   assert.equal(g.overstop_lane0_h, "none");
   assert.equal(g.overstop_threshold_h, "none");
   assert.equal(g.overstop_reason, "THRESHOLD_NOT_RULED");
+  assert.equal(g.overstop_open, "NONE");
+  assert.equal(g.overstop_long, "0");
+});
+
+test("열린 이유(openCauses): 사유 쪽 4 + 기계 쪽 토큰이 함께 나오고 로그 조각은 쉼표로 잇는다 · 닫힌 집합 밖 이름은 로그에서 버린다", () => {
+  const expired = reason({
+    openedAt: iso(NOW - 3 * H),
+    recheckBy: iso(NOW - H),
+  });
+  const capped = reason({ recheckBy: iso(NOW - H + 13 * H) });
+  const legacy = { id: "old", openedAt: iso(NOW - 30 * H), worktrees: "*" };
+  const closedOld = reason({ closedAt: iso(NOW - 2 * H) });
+  const a = args({
+    reasonsText: reasonsOf(expired, capped, legacy, closedOld),
+    memoryGateStateText: closedState({ at: iso(NOW - 13 * H) }),
+  });
+  const r = judgeIdleOverstop(a);
+  assert.equal(r.verdict, "OVERSTOP");
+  assert.deepEqual(r.openCauses, [
+    "REASON_EXPIRED",
+    "REASON_CAP_EXCEEDED",
+    "REASON_INVALID",
+    "STATE_STALE",
+  ]);
+  const line = formatOverstopLogFields(r, { thresholdMs: N });
+  assert.match(
+    line,
+    / overstop_open=REASON_EXPIRED,REASON_CAP_EXCEEDED,REASON_INVALID,STATE_STALE /,
+  );
+  // 닫힌 사유 · 아직 안 열린 사유뿐이면 이력이지 열린 이유가 아니다 -> NO_VALID_REASON 한 낱말.
+  const onlyHistory = judgeIdleOverstop(
+    args({
+      reasonsText: reasonsOf(closedOld, reason({ openedAt: iso(NOW + H) })),
+    }),
+  );
+  assert.deepEqual(onlyHistory.openCauses, ["NO_VALID_REASON"]);
+  // 사유 파일이 깨졌으면 그 한 가지가 이유다.
+  const broken = judgeIdleOverstop(args({ reasonsText: "{not json" }));
+  assert.deepEqual(broken.openCauses, ["REASONS_READ_FAILED"]);
+  // 판정 결과를 만지는 방어: 모르는 토큰은 로그에 싣지 않는다.
+  const forged = formatOverstopLogFields(
+    { ...r, openCauses: ["EVIL TOKEN", "STATE_STALE"] },
+    { thresholdMs: N },
+  );
+  assert.match(forged, / overstop_open=STATE_STALE /);
+});
+
+test("«길다» 표지: 정당 유휴 레인 0 이 72h 이상이면 longJustified · 정확히 72h 가 경계 · 정당이 아니면 항상 false · 로그 overstop_long=1", () => {
+  const reasonsLong = reasonsOf(
+    reason({ openedAt: iso(NOW - H), recheckBy: iso(NOW + 5 * H) }),
+  );
+  const just = (agoMs) =>
+    judgeIdleOverstop(
+      args({ ledgerText: idleLedger(agoMs), reasonsText: reasonsLong }),
+    );
+  const below = just(LONG - 1);
+  assert.equal(below.verdict, "IDLE_JUSTIFIED");
+  assert.equal(below.longJustified, false);
+  assert.equal(below.justifiedMs, LONG - 1);
+  const at = just(LONG);
+  assert.equal(at.longJustified, true);
+  assert.equal(at.justifiedMs, LONG);
+  assert.match(
+    formatOverstopLogFields(at, { thresholdMs: N }),
+    / overstop_long=1$/,
+  );
+  // 길어도 과잉(OVERSTOP)이거나 활성이면 길다 표지가 아니다.
+  const over = judgeIdleOverstop(args({ ledgerText: idleLedger(100 * H) }));
+  assert.equal(over.verdict, "OVERSTOP");
+  assert.equal(over.longJustified, false);
+  assert.equal(over.justifiedMs, null);
 });
 
 test("로그 조각: 소수 임계(2.5h) · 163.5h 레인 0 · 쓸 수 없는 결과는 던지지 않고 UNDECIDABLE 줄", () => {
@@ -790,7 +1002,7 @@ test("로그 조각: 소수 임계(2.5h) · 163.5h 레인 0 · 쓸 수 없는 �
       line,
       /^overstop_status=UNDECIDABLE overstop_verdict=UNDECIDABLE /,
     );
-    assert.equal(line.split(" ").length, 6);
+    assert.equal(line.split(" ").length, 8);
   }
 });
 
