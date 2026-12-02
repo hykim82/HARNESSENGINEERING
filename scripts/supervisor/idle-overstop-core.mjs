@@ -553,3 +553,8 @@ export function formatOverstopLogFields(res, opts) {
     `overstop_long=${r.longJustified === true ? 1 : 0}`,
   ].join(" ");
 }
+
+// HYK-506-reason-expiry-1: 좌석 유휴 축(orch-stall-detect.mjs isReasonOpen)이 같은
+// 사유 판정을 «그대로» 부르도록 내보내는 줄뿐이다(로직 바이트 0).
+export { classifyReason };
+export { BUCKET as REASON_BUCKET };
