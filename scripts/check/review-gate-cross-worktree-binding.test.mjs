@@ -336,7 +336,10 @@ test("(3) 자기 승인 차단: 공유 캐시에 role: REVIEW가 없는 승인 �
         1,
         "self-certified evidence (no role: REVIEW) must still block",
       );
-      assert.match(run.stderr, /self-certification blocked/);
+      assert.match(
+        run.stderr,
+        /has no `role: REVIEW` line \(text check only -- not an identity check\)/,
+      );
     } finally {
       rmSync(codeWt, { recursive: true, force: true });
     }

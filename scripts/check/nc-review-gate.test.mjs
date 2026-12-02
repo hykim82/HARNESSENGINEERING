@@ -109,7 +109,10 @@ test("NC-1 review-gate/attack: 'verdict: approved' present but no 'role: REVIEW*
       false,
       "the CODER itself writing 'approved' must not pass",
     );
-    assert.match(result.reason, /independent reviewer|self-certification/);
+    assert.match(
+      result.reason,
+      /has no `role: REVIEW` line \(text check only -- not an identity check\)/,
+    );
   });
 });
 
