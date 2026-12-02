@@ -15,7 +15,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runWatchOnce,
@@ -31,8 +31,25 @@ function repoRoot() {
 const ROOT = repoRoot();
 const NOW_MS = Date.parse("2026-08-24T09:00:00+09:00");
 
+// HYK-508: watchDir 를 «전용 부모 폴더» 안에 둔다 -- runWatchOnce 의 과부하 중단
+// 축은 dirname(watchDir) 를 통제 폴더로 읽어 admission-ledger.json 등 고정 이름을
+// 거기서 찾는다(idle-overstop-wire.mjs). watchDir 가 os.tmpdir() 바로 아래면 그
+// 폴더가 공용 임시 폴더가 되어 다른 시험·프로세스의 파일을 읽을 수 있다. 정리는
+// dirname(watchDir) 통째로 한다.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-blocked-term-"));
+  const parent = fs.mkdtempSync(join(tmpdir(), "nc-watch-run-blocked-term-"));
+  return join(parent, "watch");
+}
+
+// HYK-508: 실제 저장소(ROOT) 대신 쓰는 합성 repoRoot. 실제 워크트리의
+// .harness/aborts 는 BLOCKED 를 겪은 날의 상태에 따라 달라지므로 시험 입력이 될
+// 수 없다(시험은 실제 .harness 를 읽지 않는다). git 호출이 필요 없는 칸만 쓴다.
+function tmpSyntheticRepoRoot() {
+  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-bt-root-"));
+}
+
+function cleanupWatchDir(watchDir) {
+  fs.rmSync(dirname(watchDir), { recursive: true, force: true });
 }
 
 function progressingExec() {
@@ -108,15 +125,20 @@ test("scanBlockedTerminationRecords: 손상된(파싱 불가) 기록 파일은 �
 test("HYK-342 2R P1-3: blockedTerminationScan을 명시로 주지 않아도(기본 실행 그대로) 이 축은 repoRoot에서 harnessDir을 스스로 찾아 항상 돈다 -- 대상이 없으면 status=NONE으로 조용하다", () => {
   const watchDirOff = tmpWatchDir();
   const watchDirRef = tmpWatchDir();
+  // HYK-508: 합성 repoRoot(빈 .harness) -- 실제 워크트리의 .harness/aborts 를
+  // 읽지 않는다. 자동 탐색이 이 합성 repoRoot 에서 harnessDir 을 찾아 읽는 것은
+  // 아래 새 칸(FOUND)이 따로 증명한다.
+  const syntheticRoot = tmpSyntheticRepoRoot();
+  fs.mkdirSync(join(syntheticRoot, ".harness"));
   try {
     const off = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: syntheticRoot,
       watchDir: watchDirOff,
       now: NOW_MS,
       execFn: () => progressingExec(),
     });
     const ref = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: syntheticRoot,
       watchDir: watchDirRef,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -129,11 +151,48 @@ test("HYK-342 2R P1-3: blockedTerminationScan을 명시로 주지 않아도(기�
     assert.match(
       off.line,
       /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
-      "이제는 명시로 안 줘도(기본 실행) 이 축의 세그먼트가 항상 로그 줄에 있어야 한다(실 저장소 .harness/aborts에 정지-종결 기록이 없는 정상 상태 -- 조용하다=NONE이지 부재가 아니다)",
+      "이제는 명시로 안 줘도(기본 실행) 이 축의 세그먼트가 항상 로그 줄에 있어야 한다(합성 repoRoot의 .harness/aborts에 정지-종결 기록이 없는 정상 상태 -- 조용하다=NONE이지 부재가 아니다)",
     );
   } finally {
-    fs.rmSync(watchDirOff, { recursive: true, force: true });
-    fs.rmSync(watchDirRef, { recursive: true, force: true });
+    cleanupWatchDir(watchDirOff);
+    cleanupWatchDir(watchDirRef);
+    fs.rmSync(syntheticRoot, { recursive: true, force: true });
+  }
+});
+
+// HYK-508: 위 P1-3 칸이 «대상이 없으면 NONE» 을 재는 짝 -- 합성 repoRoot의
+// .harness/aborts에 중단 기록이 «있으면» blockedTerminationScan 없이도 FOUND로
+// 잡힌다(자동 탐색이 실제로 그 repoRoot를 읽는다는 증거).
+test("HYK-508: 합성 repoRoot의 .harness/aborts에 중단 기록이 있으면 blockedTerminationScan 없이도 FOUND로 잡힌다(자동 탐색이 실제로 그 repoRoot를 읽는다)", () => {
+  const syntheticRoot = tmpSyntheticRepoRoot();
+  const watchDir = tmpWatchDir();
+  try {
+    writeAbortJson(
+      join(syntheticRoot, ".harness", "aborts"),
+      "CODER-abort-r1.json",
+      {
+        role: "CODER",
+        harnessTaskLabel: "HYK-9508",
+        evidence: {
+          source: "relay-handshake-blocked-termination",
+          state: "BLOCKED",
+        },
+        recordedAt: "2026-08-24T00:00:00.000Z",
+      },
+    );
+    const result = runWatchOnce({
+      repoRoot: syntheticRoot,
+      watchDir,
+      now: NOW_MS,
+      execFn: () => progressingExec(),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=FOUND blocked_termination_count=1 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    cleanupWatchDir(watchDir);
+    fs.rmSync(syntheticRoot, { recursive: true, force: true });
   }
 });
 
@@ -160,7 +219,7 @@ test("opt-in: blockedTerminationScan을 주면 실제 runWatchOnce 진입점을 
     assert.match(result.line, /blocked_termination_status=FOUND/);
     assert.match(result.line, /blocked_termination_count=1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    cleanupWatchDir(watchDir);
     fs.rmSync(harnessDir, { recursive: true, force: true });
   }
 });
