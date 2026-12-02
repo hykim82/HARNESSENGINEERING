@@ -587,6 +587,67 @@ function notOkLines(tapText) {
   return (tapText ?? "").split(/\r?\n/).filter((l) => /^not ok \d+ /.test(l));
 }
 
+// HYK-509: an installed child that fails used to surface only as
+// `${stdout}${stderr}`.slice(-1500) -- for a ~78-cell child (e.g. the
+// installed hyk494-runner-lock.test.mjs) that window holds only the LAST few
+// passing cells and the summary, so the failing cell's own name was cut off
+// (2 sightings, ORCH could not name the cell, 2026-12-01/02). The digest
+// below lifts each failing cell's `not ok` line (any nesting depth) plus the
+// `location:` (file:line:col) and first `error:` line of its own YAML block
+// out of the whole TAP text, so the assertion message names the failing cell
+// no matter how far above the last-1500-char window it sits. Message only:
+// pass/fail and exception matching (notOkLines, parseTapFailCount) are
+// untouched.
+const FAILED_CELL_DIGEST_MAX_LINES = 60;
+const TAP_RESULT_LINE_RE = /^\s*(?:not )?ok \d+ /;
+
+function yamlBlockDigest(lines, from) {
+  const picked = [];
+  for (let j = from; j < lines.length; j += 1) {
+    const line = lines[j];
+    if (/^\s*\.\.\.\s*$/.test(line) || TAP_RESULT_LINE_RE.test(line)) break;
+    const loc = /^\s*location:\s*(.+)$/.exec(line);
+    if (loc) picked.push(`    location: ${loc[1]}`);
+    const err = /^\s*error:\s*(.*)$/.exec(line);
+    if (err) {
+      const first = /^\|[-+]?$/.test(err[1])
+        ? (lines[j + 1] ?? "").trim()
+        : err[1];
+      picked.push(`    error: ${first}`);
+    }
+  }
+  return picked;
+}
+
+function failedCellDigest(tapText) {
+  const lines = (tapText ?? "").split(/\r?\n/);
+  const digest = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!/^\s*not ok \d+ /.test(lines[i])) continue;
+    digest.push(lines[i].trim(), ...yamlBlockDigest(lines, i + 1));
+  }
+  return digest.slice(0, FAILED_CELL_DIGEST_MAX_LINES);
+}
+
+// The failure tail one unexpectedly-failing installed file contributes to
+// the main assertion message: the failing cells' digest first (when the TAP
+// names any), then the unchanged last-1500-char raw window.
+function unexpectedFailureTail(result) {
+  const combined = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+  const digest = failedCellDigest(result.stdout);
+  const head =
+    digest.length > 0
+      ? `failing cell(s) named by the installed run's TAP 'not ok' lines (HYK-509):\n${digest.join("\n")}\n\n--- last 1500 chars of the run's output ---\n`
+      : "";
+  return `${head}${combined.slice(-1500)}`;
+}
+
+function unexpectedFailuresMessage(unexpectedFailures) {
+  return `installed test file(s) failed that are NOT in INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS -- either fix the install list (ⓑ 편입) or add a reasoned exception:\n${unexpectedFailures
+    .map((f) => `--- ${f.rel} ---\n${f.tail}`)
+    .join("\n\n")}`;
+}
+
 test("parseTapFailCount mutation guard (⑭, H41-P3-c): a subtest leaking its own 'fail 0'-shaped line (escaped to '# fail 0' by node's tap reporter) before the real top-level summary must not be read as the real fail count", () => {
   const leakedFakeFailLineFirst =
     "# Subtest: a prior subtest whose own console output happens to look like a summary\n" +
@@ -691,21 +752,149 @@ function classifyInstalledTestFileRun(t, targetRepo, rel, exceptionsByFile) {
       gate,
       retried,
       outcome: "unexpected",
-      tail: `${result.stdout ?? ""}${result.stderr ?? ""}`.slice(-1500),
+      tail: unexpectedFailureTail(result),
     };
   }
   const mismatches = exceptionShapeMismatches(entry, result);
   if (mismatches.length > 0) {
-    const combined = `${result.stdout ?? ""}${result.stderr ?? ""}`;
     return {
       gate,
       retried,
       outcome: "unexpected",
-      tail: `exception '${rel}' no longer matches its fixed shape (P2-3):\n${mismatches.join("\n")}\n\n${combined.slice(-1500)}`,
+      tail: `exception '${rel}' no longer matches its fixed shape (P2-3):\n${mismatches.join("\n")}\n\n${unexpectedFailureTail(result)}`,
     };
   }
   return { gate, retried, outcome: "exception-matched" };
 }
+
+// HYK-509: fixed cells for the failing-cell digest (the assertion message of
+// the main real-install test below now names the failing child cell).
+const SYNTHETIC_FAILING_CELL_NAME =
+  "synthetic FAILING cell: two real child processes never overlap -- HYK-509 marker";
+const SYNTHETIC_TAP_FAILING_FIRST = [
+  "TAP version 13",
+  `# Subtest: ${SYNTHETIC_FAILING_CELL_NAME}`,
+  `not ok 1 - ${SYNTHETIC_FAILING_CELL_NAME}`,
+  "  ---",
+  "  duration_ms: 0.5",
+  "  type: 'test'",
+  "  location: 'C:\\\\synthetic\\\\hyk494-runner-lock.test.mjs:1869:1'",
+  "  failureType: 'testCodeFailure'",
+  "  error: |-",
+  "    locked run must NOT overlap (got 1ms)",
+  "    + actual - expected",
+  "  code: 'ERR_ASSERTION'",
+  "  ...",
+  ...Array.from({ length: 40 }, (_, i) =>
+    [
+      `# Subtest: synthetic passing filler cell ${i}`,
+      `ok ${i + 2} - synthetic passing filler cell ${i} -- padding so the last 1500 chars hold only passing cells`,
+      "  ---",
+      "  duration_ms: 0.4",
+      "  type: 'test'",
+      "  ...",
+    ].join("\n"),
+  ),
+  "1..41",
+  "# tests 41",
+  "# suites 0",
+  "# pass 40",
+  "# fail 1",
+  "# cancelled 0",
+  "# skipped 0",
+  "# todo 0",
+  "# duration_ms 12.3",
+].join("\n");
+
+test("HYK-509 failure tail: the failing child cell's own 'not ok' line + location + error reach the message although it sits far above the last-1500-char window (control: the old window alone misses it)", () => {
+  const result = { stdout: SYNTHETIC_TAP_FAILING_FIRST, stderr: "" };
+  const oldWindow = `${result.stdout}${result.stderr}`.slice(-1500);
+  assert.equal(
+    oldWindow.includes(SYNTHETIC_FAILING_CELL_NAME),
+    false,
+    "control broke: the synthetic TAP's failing cell sits INSIDE the last 1500 chars, so this cell would prove nothing about truncation",
+  );
+  const tail = unexpectedFailureTail(result);
+  assert.ok(
+    tail.includes(`not ok 1 - ${SYNTHETIC_FAILING_CELL_NAME}`),
+    `the failing cell's 'not ok' line is missing from the failure tail:\n${tail}`,
+  );
+  assert.ok(
+    tail.includes("hyk494-runner-lock.test.mjs:1869:1"),
+    `the failing cell's location (file:line:col) is missing from the failure tail:\n${tail}`,
+  );
+  assert.ok(
+    tail.includes("error: locked run must NOT overlap (got 1ms)"),
+    `the failing cell's first error line is missing from the failure tail:\n${tail}`,
+  );
+  const message = unexpectedFailuresMessage([
+    { rel: "scripts/check/hyk494-runner-lock.test.mjs", tail },
+  ]);
+  assert.ok(
+    message.includes("--- scripts/check/hyk494-runner-lock.test.mjs ---") &&
+      message.includes(`not ok 1 - ${SYNTHETIC_FAILING_CELL_NAME}`),
+    `the assertion message does not carry the failing cell under its file header:\n${message}`,
+  );
+});
+
+test("HYK-509 failure tail: no 'not ok' line anywhere -> the tail is exactly the old last-1500-char window (nothing invented)", () => {
+  const result = { stdout: "TAP version 13\n# tests 0\n", stderr: "boom\n" };
+  assert.equal(failedCellDigest(result.stdout).length, 0);
+  assert.equal(
+    unexpectedFailureTail(result),
+    `${result.stdout}${result.stderr}`.slice(-1500),
+  );
+});
+
+const SYNTHETIC_FAILING_CHILD_SOURCE = [
+  `import { test } from "node:test";`,
+  `import assert from "node:assert/strict";`,
+  `test(${JSON.stringify(SYNTHETIC_FAILING_CELL_NAME)}, () => {`,
+  `  assert.ok(false, "synthetic overlap (got 1ms)");`,
+  `});`,
+  `for (let i = 0; i < 60; i += 1) {`,
+  `  test(\`synthetic passing filler cell \${i} -- padding so the last 1500 chars of the TAP hold only passing cells\`, () => {});`,
+  `}`,
+].join("\n");
+
+test("HYK-509 failure tail wiring: classifyInstalledTestFileRun (real production path, real child `node --test`) returns a tail that names the failing cell even though 60 later passing cells push it out of the last-1500-char window", () => {
+  const dir = mkdtempSync(path.join(longFormTmpdir(), "hyk509-failtail-"));
+  try {
+    const rel = "scripts/check/synthetic-failing.test.mjs";
+    mkdirSync(path.join(dir, "scripts", "check"), { recursive: true });
+    writeFileSync(path.join(dir, rel), SYNTHETIC_FAILING_CHILD_SOURCE);
+    const raw = runOneInstalledTestFile(dir, rel);
+    const rawText = `${raw.stdout ?? ""}${raw.stderr ?? ""}`;
+    assert.equal(
+      rawText.slice(-1500).includes(SYNTHETIC_FAILING_CELL_NAME),
+      false,
+      "control broke: the real child's failing cell sits INSIDE the last 1500 chars, so this cell would prove nothing about truncation",
+    );
+    const { outcome, tail } = classifyInstalledTestFileRun(
+      { diagnostic() {} },
+      dir,
+      rel,
+      new Map(),
+    );
+    assert.equal(outcome, "unexpected");
+    assert.ok(
+      new RegExp(
+        `not ok \\d+ - ${SYNTHETIC_FAILING_CELL_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+      ).test(tail),
+      `the real failing cell's 'not ok' line is missing from the classify tail:\n${tail.slice(0, 1500)}`,
+    );
+    // (the `location:` line is printed by this Node's TAP reporter but is not
+    // asserted here: the digest forwards it when present, the unit cell
+    // above fixes that with a fixed TAP text, and the CI Node line (20) was
+    // not measured on this machine)
+    assert.ok(
+      tail.includes("synthetic overlap (got 1ms)"),
+      `the real failing cell's own error text is missing from the classify tail:\n${tail.slice(0, 1500)}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("install-net-closure: real installer -> real git target -> every installed .test.mjs actually RUNS (not just imports) with 0 failures, except the named, reasoned exceptions", (t) => {
   const { base, targetRepo } = makeSyntheticTarget("hyk209-install-net-");
@@ -785,9 +974,7 @@ test("install-net-closure: real installer -> real git target -> every installed 
     assert.deepEqual(
       unexpectedFailures.map((f) => f.rel),
       [],
-      `installed test file(s) failed that are NOT in INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS -- either fix the install list (ⓑ 편입) or add a reasoned exception:\n${unexpectedFailures
-        .map((f) => `--- ${f.rel} ---\n${f.tail}`)
-        .join("\n\n")}`,
+      unexpectedFailuresMessage(unexpectedFailures),
     );
     // Every exception is real/still-reproducing -- an exception that
     // stopped failing (e.g. once the adapters layer is eventually
