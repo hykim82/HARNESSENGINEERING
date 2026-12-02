@@ -1724,7 +1724,7 @@ test("installLockReleaseOnSignal: release() throwing still exits (best-effort --
 function lockRaceChildScript() {
   return [
     `import { acquireRunnerLock, releaseRunnerLock } from ${JSON.stringify(RUNNER_LOCK_URL)};`,
-    `import { existsSync, writeFileSync, appendFileSync } from "node:fs";`,
+    `import { existsSync, writeFileSync, appendFileSync, readFileSync } from "node:fs";`,
     `const lockPath = process.argv[1];`,
     `const holdMs = Number(process.argv[2]);`,
     `const outPath = process.argv[3];`,
@@ -1739,6 +1739,20 @@ function lockRaceChildScript() {
     // counterpart's waiting marker exists. Both default to "" (skipped).
     `const waitingPath = process.argv[8] || "";`,
     `const holdUntilPath = process.argv[9] || "";`,
+    // HYK-509: the overlap verdict no longer reads any clock. Every child
+    // appends "ACQ <label>" (right after its acquire returned) and "REL
+    // <label>" (right BEFORE it releases the lock) to ONE shared event log;
+    // the kernel orders those appends, so the file order is a causal fact
+    // (A's REL append -> A's release -> B's acquire -> B's ACQ append), not
+    // a comparison of two processes' Date.now() readings.
+    `const eventLogPath = process.argv[10] || "";`,
+    `const label = process.argv[11] || "";`,
+    `const counterpartLabel = process.argv[12] || "";`,
+    `const holdForCounterpart = process.argv[13] === "1";`,
+    `const logEvent = (kind) => { if (eventLogPath) appendFileSync(eventLogPath, kind + " " + label + "\\n"); };`,
+    `const counterpartAcquired = () => {`,
+    `  try { return readFileSync(eventLogPath, "utf8").split("\\n").includes("ACQ " + counterpartLabel); } catch { return false; }`,
+    `};`,
     `let sleptOnce = false;`,
     `const sleepFn = (ms) => {`,
     `  if (waitingPath && !sleptOnce) { sleptOnce = true; writeFileSync(waitingPath, "1"); }`,
@@ -1756,21 +1770,30 @@ function lockRaceChildScript() {
     `}`,
     `let r = { waitMs: 0, pollCount: 0, reclaimedOrphan: false, nested: false, lockId: null };`,
     `if (!noLock) r = acquireRunnerLock({ lockPath, pollIntervalMs: 15, timeoutMs: ${GENEROUS_EVENTUAL_ACQUIRE_TIMEOUT_MS}, ...(waitingPath ? { sleepFn } : {}) });`,
-    `const acquiredAtMs = Date.now();`,
-    `writeFileSync(outPath, JSON.stringify({ pid: process.pid, acquiredAtMs, r }) + "\\n");`,
-    `if (holdUntilPath && !sleptOnce) {`,
+    `logEvent("ACQ");`,
+    `writeFileSync(outPath, JSON.stringify({ pid: process.pid, r }) + "\\n");`,
+    // The holder keeps holding until the counterpart's waiting marker exists
+    // (HYK-505) -- OR until the counterpart's own "ACQ" is already in the
+    // event log: with a working lock that second exit cannot fire before this
+    // child released, so it changes nothing; without a working lock it ends
+    // the hold at once, so the overlap is recorded and judged (instead of a
+    // 20s hold-until timeout that would fail the cell for a different
+    // reason). `holdForCounterpart` is the no-lock control's hold: it holds
+    // until the counterpart has acquired too, i.e. until the overlap is a
+    // logged fact.
+    `if ((holdUntilPath && !sleptOnce) || holdForCounterpart) {`,
     `  const holdUntilStartMs = Date.now();`,
-    `  while (!existsSync(holdUntilPath)) {`,
+    `  while (!((holdUntilPath && existsSync(holdUntilPath)) || counterpartAcquired())) {`,
     `    if (Date.now() - holdUntilStartMs > rendezvousTimeoutMs) {`,
-    `      throw new Error(\`hold-until timeout: counterpart never signalled it was waiting (\${holdUntilPath}) after \${rendezvousTimeoutMs}ms\`);`,
+    `      throw new Error(\`hold-until timeout: counterpart never signalled it was waiting (\${holdUntilPath}) nor acquired after \${rendezvousTimeoutMs}ms\`);`,
     `    }`,
     `    await new Promise((res) => setTimeout(res, 5));`,
     `  }`,
     `}`,
     `await new Promise((res) => setTimeout(res, holdMs));`,
-    `const releasedAtMs = Date.now();`,
+    `logEvent("REL");`,
     `if (!noLock) releaseRunnerLock({ lockPath, lockId: r.lockId });`,
-    `appendFileSync(outPath, JSON.stringify({ releasedAtMs }) + "\\n");`,
+    `appendFileSync(outPath, JSON.stringify({ released: true }) + "\\n");`,
   ].join("\n");
 }
 
@@ -1784,6 +1807,10 @@ function spawnRaceChild({
   rendezvousTimeoutMs = 0,
   waitingPath = "",
   holdUntilPath = "",
+  eventLogPath = "",
+  label = "",
+  counterpartLabel = "",
+  holdForCounterpart = false,
 }) {
   return new Promise((resolve) => {
     const child = spawn(
@@ -1802,6 +1829,10 @@ function spawnRaceChild({
         String(rendezvousTimeoutMs),
         waitingPath,
         holdUntilPath,
+        eventLogPath,
+        label,
+        counterpartLabel,
+        holdForCounterpart ? "1" : "0",
       ],
       { stdio: "ignore", env: cleanEnv() },
     );
@@ -1812,6 +1843,50 @@ function spawnRaceChild({
 function readRaceOutput(outPath) {
   const [first, second] = readFileSync(outPath, "utf8").trim().split("\n");
   return { ...JSON.parse(first), ...JSON.parse(second) };
+}
+
+// HYK-509: the overlap verdict of the two real-child cells below, judged from
+// the shared critical-section event log (one "ACQ <label>" / "REL <label>"
+// line per event, file order = causal order -- see lockRaceChildScript) and
+// NOT from any clock. Why: the cell used to compare `Math.min(releasedAtMs) -
+// Math.max(acquiredAtMs)` where the two numbers came from two DIFFERENT
+// processes' `Date.now()`; a correct serial order whose real release->acquire
+// gap is only a few ms flipped to "overlap 1ms" whenever the two processes'
+// wall clocks disagreed by more than that gap (3 sightings, the 3rd =
+// `locked run must NOT overlap (got 1ms)`). The log has no timestamps, so no
+// skew, resolution or step of any clock can change the verdict.
+// `maxInside` = the largest number of labels between their ACQ and REL at
+// the same moment (>=2 = two processes held the critical section together);
+// `wellFormed` = every label ACQ'd exactly once and REL'd after its ACQ.
+function judgeCriticalSectionLog(logText) {
+  const events = String(logText)
+    .split(/\r?\n/)
+    .filter((line) => line !== "")
+    .map((line) => line.split(" "));
+  const inside = new Set();
+  const acquired = new Set();
+  let maxInside = 0;
+  let wellFormed = events.length > 0;
+  for (const [kind, label] of events) {
+    if (kind === "ACQ") {
+      if (acquired.has(label)) wellFormed = false;
+      acquired.add(label);
+      inside.add(label);
+      maxInside = Math.max(maxInside, inside.size);
+    } else if (kind === "REL") {
+      if (!inside.has(label)) wellFormed = false;
+      inside.delete(label);
+    } else {
+      wellFormed = false;
+    }
+  }
+  if (inside.size !== 0) wellFormed = false;
+  return {
+    wellFormed,
+    maxInside,
+    acquirers: acquired.size,
+    sequence: events.map((e) => e.join(":")).join(" "),
+  };
 }
 
 // product_scope ⓘ seam (kept permanently, not a one-off probe): a real
@@ -1830,7 +1905,14 @@ test("RED baseline (no lock at all): two real child processes started together o
   const out2 = join(dir, "out2.json");
   const ready1 = join(dir, "ready1.flag");
   const ready2 = join(dir, "ready2.flag");
+  const eventLog = join(dir, "events.log");
   try {
+    // HYK-509: the no-lock overlap CONTROL now speaks the same event-log
+    // language as the GREEN cell below -- each child, after acquiring
+    // nothing, holds until the counterpart's ACQ is in the log, so "both
+    // inside at once" is a logged fact (not a window of wall-clock ms that
+    // two processes' clocks must agree on). The same judge that must say
+    // "overlap" here must say "no overlap" for the locked run.
     const child1 = spawnRaceChild({
       lockPath,
       holdMs: 250,
@@ -1839,6 +1921,10 @@ test("RED baseline (no lock at all): two real child processes started together o
       readyPath: ready1,
       counterpartReadyPath: ready2,
       rendezvousTimeoutMs: GENEROUS_EVENTUAL_ACQUIRE_TIMEOUT_MS,
+      eventLogPath: eventLog,
+      label: "c1",
+      counterpartLabel: "c2",
+      holdForCounterpart: true,
     });
     await new Promise((res) => setTimeout(res, START_SKEW_SEAM_MS));
     const child2 = spawnRaceChild({
@@ -1849,17 +1935,23 @@ test("RED baseline (no lock at all): two real child processes started together o
       readyPath: ready2,
       counterpartReadyPath: ready1,
       rendezvousTimeoutMs: GENEROUS_EVENTUAL_ACQUIRE_TIMEOUT_MS,
+      eventLogPath: eventLog,
+      label: "c2",
+      counterpartLabel: "c1",
+      holdForCounterpart: true,
     });
     const codes = await Promise.all([child1, child2]);
     assert.deepEqual(codes, [0, 0]);
-    const a = readRaceOutput(out1);
-    const b = readRaceOutput(out2);
-    const overlap =
-      Math.min(a.releasedAtMs, b.releasedAtMs) -
-      Math.max(a.acquiredAtMs, b.acquiredAtMs);
-    assert.ok(
-      overlap > 0,
-      `RED baseline must overlap (got overlap=${overlap}ms, start skew seam=${START_SKEW_SEAM_MS}ms) -- without the lock, two started-together processes' hold windows intersect`,
+    const verdict = judgeCriticalSectionLog(readFileSync(eventLog, "utf8"));
+    assert.equal(
+      verdict.wellFormed && verdict.acquirers === 2,
+      true,
+      `RED baseline event log is malformed (sequence: ${verdict.sequence})`,
+    );
+    assert.equal(
+      verdict.maxInside,
+      2,
+      `RED baseline must overlap (event order: ${verdict.sequence}, start skew seam=${START_SKEW_SEAM_MS}ms) -- without the lock, two started-together processes are inside the critical section together`,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1882,6 +1974,9 @@ test("GREEN (locked): two real child processes started together on the SAME lock
     // guaranteed whatever the start skew -- then asserted as pollCount.
     const waiting1 = join(dir, "waiting1.flag");
     const waiting2 = join(dir, "waiting2.flag");
+    // HYK-509: overlap is judged from this shared event log (ACQ/REL file
+    // order, no clock), not from two processes' Date.now() readings.
+    const eventLog = join(dir, "events.log");
     const t0 = Date.now();
     const codes = await Promise.all([
       spawnRaceChild({
@@ -1892,6 +1987,9 @@ test("GREEN (locked): two real child processes started together on the SAME lock
         waitingPath: waiting1,
         holdUntilPath: waiting2,
         rendezvousTimeoutMs: GENEROUS_EVENTUAL_ACQUIRE_TIMEOUT_MS,
+        eventLogPath: eventLog,
+        label: "c1",
+        counterpartLabel: "c2",
       }),
       spawnRaceChild({
         lockPath,
@@ -1901,16 +1999,26 @@ test("GREEN (locked): two real child processes started together on the SAME lock
         waitingPath: waiting2,
         holdUntilPath: waiting1,
         rendezvousTimeoutMs: GENEROUS_EVENTUAL_ACQUIRE_TIMEOUT_MS,
+        eventLogPath: eventLog,
+        label: "c2",
+        counterpartLabel: "c1",
       }),
     ]);
     const wallMs = Date.now() - t0;
     assert.deepEqual(codes, [0, 0]);
     const a = readRaceOutput(out1);
     const b = readRaceOutput(out2);
-    const overlap =
-      Math.min(a.releasedAtMs, b.releasedAtMs) -
-      Math.max(a.acquiredAtMs, b.acquiredAtMs);
-    assert.ok(overlap <= 0, `locked run must NOT overlap (got ${overlap}ms)`);
+    const verdict = judgeCriticalSectionLog(readFileSync(eventLog, "utf8"));
+    assert.equal(
+      verdict.wellFormed && verdict.acquirers === 2,
+      true,
+      `locked run's critical-section event log is malformed (sequence: ${verdict.sequence})`,
+    );
+    assert.equal(
+      verdict.maxInside,
+      1,
+      `locked run must NOT overlap (critical-section event order: ${verdict.sequence})`,
+    );
     assert.ok(
       wallMs >= 450,
       `serialized total wall time (${wallMs}ms) should be close to holdMs*2=500ms, never ~250ms (parallel)`,
@@ -1932,6 +2040,92 @@ test("GREEN (locked): two real child processes started together on the SAME lock
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// HYK-509: fixed cells for the event-log judge itself (synthetic logs, no
+// process, no clock) -- the two real-child cells above are only as honest as
+// this judge, so it must say "overlap" for an overlapped log AND "serial" for
+// a serial one, and must not accept a malformed log as "serial".
+test("HYK-509 judgeCriticalSectionLog: a serial log is no overlap (maxInside 1) and an overlapped log is overlap (maxInside 2) -- the control pair the two real-child cells rely on", () => {
+  const serial = judgeCriticalSectionLog("ACQ c1\nREL c1\nACQ c2\nREL c2\n");
+  assert.deepEqual(
+    { w: serial.wellFormed, m: serial.maxInside, a: serial.acquirers },
+    { w: true, m: 1, a: 2 },
+  );
+  assert.equal(serial.sequence, "ACQ:c1 REL:c1 ACQ:c2 REL:c2");
+  const overlapped = judgeCriticalSectionLog(
+    "ACQ c2\nACQ c1\nREL c2\nREL c1\n",
+  );
+  assert.deepEqual(
+    {
+      w: overlapped.wellFormed,
+      m: overlapped.maxInside,
+      a: overlapped.acquirers,
+    },
+    { w: true, m: 2, a: 2 },
+  );
+  // an overlap of "1ms" in the old clock arithmetic is, in the log, exactly
+  // this shape: c2 ACQ'd before c1's REL -- no number to round or skew.
+  const barelyOverlapped = judgeCriticalSectionLog(
+    "ACQ c1\nACQ c2\nREL c1\nREL c2",
+  );
+  assert.equal(barelyOverlapped.maxInside, 2);
+});
+
+test("HYK-509 judgeCriticalSectionLog: a malformed log (empty, REL before ACQ, double ACQ, never released, unknown event) is never judged well-formed", () => {
+  for (const bad of [
+    "",
+    "REL c1\nACQ c1\n",
+    "ACQ c1\nACQ c1\nREL c1\n",
+    "ACQ c1\nREL c1\nACQ c2\n",
+    "ACQ c1\nFOO c1\nREL c1\n",
+  ]) {
+    assert.equal(
+      judgeCriticalSectionLog(bad).wellFormed,
+      false,
+      `a malformed log was judged well-formed: ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+// HYK-509 source-shape guard (honest limit: it sees the NAMES of the old
+// stamps and the old `Math.min(...) - Math.max(...)` arithmetic, not any
+// clock under a different name): neither the real-child script nor the two
+// real-child cells' own source may go back to timestamps compared across two
+// processes.
+function testBlockSource(titlePrefix) {
+  const source = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  const start = source.indexOf(`test("${titlePrefix}`);
+  assert.notEqual(start, -1, `test block not found: ${titlePrefix}`);
+  const end = source.indexOf("\n});\n", start);
+  return source.slice(start, end);
+}
+
+test("HYK-509 guard: the real-child script stamps no wall clock for overlap and the two real-child cells judge overlap from the event log, not from cross-process Date.now() arithmetic", () => {
+  const childSource = lockRaceChildScript();
+  for (const stamp of ["acquiredAtMs", "releasedAtMs"]) {
+    assert.equal(
+      childSource.includes(stamp),
+      false,
+      `the real-child script writes '${stamp}' again -- overlap must not be judged from two processes' Date.now()`,
+    );
+  }
+  for (const title of [
+    "RED baseline (no lock at all)",
+    "GREEN (locked): two real child processes",
+  ]) {
+    const block = testBlockSource(title);
+    assert.equal(
+      /AtMs/.test(block),
+      false,
+      `cell '${title}' compares clock stamps again`,
+    );
+    assert.equal(
+      block.includes("judgeCriticalSectionLog("),
+      true,
+      `cell '${title}' no longer judges overlap with judgeCriticalSectionLog`,
+    );
   }
 });
 

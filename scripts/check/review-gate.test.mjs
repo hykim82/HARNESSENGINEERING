@@ -33,7 +33,11 @@ test("(b) HYK tag + missing review file -> blocked", () => {
 test("(c) HYK tag + approved review evidence with independent reviewer marker -> ok", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "feat: add thing (HYK-999)",
       reviewPath,
@@ -46,7 +50,8 @@ test("(d) skip-review trailer with reason -> ok", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
     const result = checkReviewGate({
-      message: "fix: hotfix (HYK-999)\n\nskip-review: prod outage, approved out-of-band\n",
+      message:
+        "fix: hotfix (HYK-999)\n\nskip-review: prod outage, approved out-of-band\n",
       reviewPath,
     });
     assert.equal(result.ok, true);
@@ -67,7 +72,11 @@ test("(e) skip-review trailer with empty reason -> blocked", () => {
 test("(f) inline bracket mention of skip-review is not a trailer; evidence path wins -> ok", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message:
         "fix: hotfix (HYK-999)\n\nDocs mention the `[skip-review: ]` token here.\n",
@@ -118,7 +127,8 @@ test("(j) skip-review line mid-message (not the trailer paragraph), no matching 
     const reviewPath = join(dir, "review.md");
     writeFileSync(reviewPath, "for: HYK-000\nverdict: approved\n", "utf8");
     const result = checkReviewGate({
-      message: "fix: x (HYK-999)\n\nskip-review: sneaky\n\nSome closing prose.\n",
+      message:
+        "fix: x (HYK-999)\n\nskip-review: sneaky\n\nSome closing prose.\n",
       reviewPath,
     });
     assert.equal(result.ok, false);
@@ -142,7 +152,11 @@ test("(k) skip-review example inside a code fence, no matching evidence -> block
 test("(l) empty skip-review example inside a code fence, evidence present -> ok via evidence path", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "fix: x (HYK-999)\n\n```\nskip-review:\n```\n",
       reviewPath,
@@ -154,7 +168,11 @@ test("(l) empty skip-review example inside a code fence, evidence present -> ok 
 test("(m) for + approved + independent reviewer role -> ok", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "feat: add thing (HYK-999)",
       reviewPath,
@@ -172,27 +190,41 @@ test("(n) for + approved but no reviewer role marker -> blocked as self-certific
       reviewPath,
     });
     assert.equal(result.ok, false);
-    assert.match(result.reason, /independent reviewer/);
+    assert.match(
+      result.reason,
+      /has no `role: REVIEW` line \(text check only -- not an identity check\)/,
+    );
   });
 });
 
 test("(o) for + approved + role is not REVIEW-* -> blocked as self-certification", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: ORCH-CLAUDE\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: ORCH-CLAUDE\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "feat: add thing (HYK-999)",
       reviewPath,
     });
     assert.equal(result.ok, false);
-    assert.match(result.reason, /independent reviewer/);
+    assert.match(
+      result.reason,
+      /has no `role: REVIEW` line \(text check only -- not an identity check\)/,
+    );
   });
 });
 
 test("(p) ready_for_review alone (no verdict: approved) is not a pass, regardless of role marker", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nready_for_review\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nready_for_review\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "feat: add thing (HYK-999)",
       reviewPath,
@@ -220,7 +252,11 @@ test("(q) subject multi-tag + all have for: lines + approved + role -> ok", () =
 test("(r) subject multi-tag + one for: missing -> blocked, reason names missing id", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-98\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-98\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "fix(init): hygiene batch (HYK-98, HYK-99)",
       reviewPath,
@@ -233,7 +269,11 @@ test("(r) subject multi-tag + one for: missing -> blocked, reason names missing 
 test("(s) subject repeats same tag twice -> deduped, single for: line suffices -> ok", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-99\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-99\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "fix: HYK-99 twice HYK-99",
       reviewPath,
@@ -245,9 +285,14 @@ test("(s) subject repeats same tag twice -> deduped, single for: line suffices -
 test("(t) subject has one tag, body has a different tag -> body tag not checked (subject-only semantics preserved)", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-999\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
-      message: "feat: add thing (HYK-999)\n\nAlso touches HYK-123 in passing.\n",
+      message:
+        "feat: add thing (HYK-999)\n\nAlso touches HYK-123 in passing.\n",
       reviewPath,
     });
     assert.equal(result.ok, true);
@@ -286,7 +331,11 @@ test("(v) abbreviated enumeration with no spaces 'HYK-98,99,106' -> blocked", ()
 test("(w) 'HYK-98, 2x faster' is not an abbreviated enumeration -> falls through to normal evidence path", () => {
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
-    writeFileSync(reviewPath, "for: HYK-98\nverdict: approved\nrole: REVIEW-CODEX\n", "utf8");
+    writeFileSync(
+      reviewPath,
+      "for: HYK-98\nverdict: approved\nrole: REVIEW-CODEX\n",
+      "utf8",
+    );
     const result = checkReviewGate({
       message: "perf: HYK-98, 2x faster",
       reviewPath,
@@ -299,7 +348,8 @@ test("(x) abbreviated enumeration + skip-review trailer -> still blocked (format
   withFixtureDir((dir) => {
     const reviewPath = join(dir, "review.md");
     const result = checkReviewGate({
-      message: "fix(init): hygiene batch 1 (HYK-98, 99)\n\nskip-review: prod outage, approved out-of-band\n",
+      message:
+        "fix(init): hygiene batch 1 (HYK-98, 99)\n\nskip-review: prod outage, approved out-of-band\n",
       reviewPath,
     });
     assert.equal(result.ok, false);

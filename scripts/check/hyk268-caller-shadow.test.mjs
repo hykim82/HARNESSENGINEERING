@@ -24,6 +24,7 @@ import {
   readdirSync,
   existsSync,
   rmSync,
+  cpSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, dirname, delimiter } from "node:path";
@@ -171,8 +172,8 @@ function childEnv(w, { pane, role, tz } = {}) {
 }
 
 // entry = "new"(relay-consume · 신뢰 원장 명시 인자) | "old"(옛 CLI · 포인터 파일).
-function consume(w, entry, envOpts) {
-  const script = entry === "new" ? NEW_ENTRY : OLD_ENTRY;
+function consume(w, entry, envOpts, scriptOverride) {
+  const script = scriptOverride ?? (entry === "new" ? NEW_ENTRY : OLD_ENTRY);
   const args = ["coder", w.harnessDir];
   if (entry === "new") args.push("--trusted-dispatch-ledger", w.ledgerPath);
   const r = spawnSync(process.execPath, [script, ...args], {
@@ -404,6 +405,62 @@ test("caller 등록부 파일 없음: caller 는 남고 env_vs_registry · regis
     reason: "REGISTRY_ABSENT",
   });
   assert.equal(readShadowRows(w).length, 1);
+});
+
+// ---- P2-C1: IDENTITY_UNAVAILABLE 갈래(격리 복제에서 조각 A 모듈을 못 찾을 때) ------------
+
+// 소비기(relay-handshake.mjs)는 조각 A 판정기(actor-identity.mjs) · 등록부 읽기
+// (seat-origin-registry.mjs)를 «선택적 동적 import» 로 불러온다. 두 파일이 없는 복제본에서
+// 소비를 돌리면 caller 의 relation 계열 칸은 null · reason = IDENTITY_UNAVAILABLE 로
+// 내려앉고 소비 자체는 그대로여야 한다. 복제본 = 실제 scripts 트리에서 시험 파일 · 이 두
+// 파일만 뺀 것(합성 임시 폴더 · 실제 파일은 읽기만).
+function stageScriptsWithout(omitted) {
+  const stageRoot = mkdtempSync(join(SCRATCH_ROOT, "stage-"));
+  const scriptsDir = join(HERE, "..");
+  cpSync(scriptsDir, join(stageRoot, "scripts"), {
+    recursive: true,
+    filter: (src) => {
+      const name = src.replace(/\\/g, "/").split("/").pop();
+      return !/\.test\.mjs$/.test(name) && !omitted.includes(name);
+    },
+  });
+  return stageRoot;
+}
+
+test("caller IDENTITY_UNAVAILABLE: 조각 A 판정기 · 등록부 읽기 모듈이 없는 복제본에서 소비하면 relation 계열 칸은 null · reason = IDENTITY_UNAVAILABLE · 소비는 그대로(종료 0 · binding · effects 무변) · 그림자 줄 1", () => {
+  const stage = stageScriptsWithout([
+    "actor-identity.mjs",
+    "seat-origin-registry.mjs",
+  ]);
+  const stagedEntry = join(stage, "scripts", "check", "relay-handshake.mjs");
+  assert.ok(existsSync(stagedEntry), "복제본에 소비기가 있다(세계 전제)");
+  assert.ok(
+    !existsSync(join(stage, "scripts", "check", "actor-identity.mjs")),
+    "복제본에 조각 A 판정기가 없다(세계 전제)",
+  );
+  const w = makeWorld("unavail-", {
+    registry: [{ paneKey: PANE_ASSIGNEE, role: "CODER", engine: "claude" }],
+  });
+  const run = consume(
+    w,
+    "old",
+    { pane: PANE_ASSIGNEE, role: "CODER" },
+    stagedEntry,
+  );
+  const receipt = assertConsumedOk(w, run);
+  const expected = {
+    pane8: "11111111",
+    relation: null,
+    env_vs_registry: null,
+    env_role: null,
+    registry_role: null,
+    entry: "old-cli",
+    reason: "IDENTITY_UNAVAILABLE",
+  };
+  assert.deepEqual(receipt.caller, expected);
+  const rows = readShadowRows(w);
+  assert.equal(rows.length, 1, "소비 1건 = 그림자 줄 1");
+  assert.deepEqual(rows[0].caller, expected);
 });
 
 test("caller 그림자 쓰기 실패(줄 파일 자리가 폴더): 소비 결과 무변(종료 0 · 영수증 caller 포함) + 표준 오류에 «호출자 그림자 기록 실패» 1줄(조용히 삼키지 않는다)", () => {

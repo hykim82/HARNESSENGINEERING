@@ -1,10 +1,29 @@
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+// HYK-242: 위 첫 줄은 격리 복제 시험들(review-gate-archive-safety 등)이 «글자 그대로» 찾아
+// 바꾸는 줄이라 바이트를 그대로 둔다 -- 새로 쓰는 fs 함수는 아래 별도 import 로 받는다.
+import { appendFileSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { execSync } from "node:child_process";
 import { recordRejectStreakFromResultText } from "./reject-streak.mjs";
 import { mainRepoRoot } from "./relay-handshake.mjs";
 import { archiveRoundEnvelopeIfNew } from "./envelope-archive.mjs";
 import { checkApprovalBinding } from "./review-approval-binding.mjs";
+
+// HYK-242 (신원 축 조각 C): «승인 출처 그림자»가 쓰는 지문 함수는 소비 영수증이 쓰는
+// 것과 «같은 함수»(consumption-receipt-writer.mjs 의 computeResultFingerprint)여야
+// 한다 -- 복제하면 조용히 어긋난다. 이 파일을 고정 목록으로 격리 복제하는 기존 시험들이
+// 새 정적 import 때문에 모듈 로드부터 깨지지 않도록 «정적 import 가 아니라» 로드 때 한 번
+// 선택적으로 불러온다(relay-handshake.mjs 의 callerShadowDeps 와 같은 이유). 못 찾으면
+// null 이고, 그림자 줄은 그 사실을 사유 토큰으로 남길 뿐 커밋 판정은 그대로다.
+let computeReceiptFingerprint = null;
+try {
+  const writerModule = await import("./consumption-receipt-writer.mjs");
+  if (typeof writerModule.computeResultFingerprint === "function") {
+    computeReceiptFingerprint = writerModule.computeResultFingerprint;
+  }
+} catch {
+  computeReceiptFingerprint = null;
+}
 
 // HYK-183: 결과 파일에 이 표지가 2개 이상이면 어느 것이 최종인지 결정할 수
 // 없으므로 조용히 하나를 고르지 않고 판정 불가로 멈춘다(2026-07-31 거짓
@@ -159,9 +178,12 @@ function evaluateReviewEvidence(content, issueIds, reviewPath) {
   }
   const hasIndependentReviewer = /role:\s*REVIEW/i.test(content);
   if (!hasIndependentReviewer) {
+    // HYK-242: 이 검사는 «글자 검사»다(`role: REVIEW` 줄이 있는가) -- 신원 검사가 아니다.
+    // 옛 문구(self-certification blocked ... independent reviewer)는 신원을 확인하는 것처럼
+    // 읽혔다. 막는 경우의 집합은 바뀌지 않았고 사유 문구만 정정했다.
     return {
       ok: false,
-      reason: `self-certification blocked: review evidence for ${issueIds.join(", ")} lacks an independent reviewer (need role: REVIEW-*)`,
+      reason: `review evidence for ${issueIds.join(", ")} has no \`role: REVIEW\` line (text check only -- not an identity check)`,
     };
   }
   return {
@@ -332,6 +354,7 @@ function cacheApprovedEvidenceShared(reviewPath, message) {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     for (const issueId of issueIds) {
       writeFileSync(sharedApprovedEvidencePath(issueId), combined, "utf8");
+      writeCacheSidecar(issueId, reviewText);
     }
     console.log(
       `shared-evidence-cache: cached approval for ${issueIds.join(", ")} -> ${dir}`,
@@ -342,6 +365,163 @@ function cacheApprovedEvidenceShared(reviewPath, message) {
     );
   }
 }
+
+// HYK-242 (신원 축 조각 C): 캐시 본문(`<id>.md`)은 review.md 에 결속 블록을 이어 붙인 «가공본»
+// 이라 그 sha256 은 소비 영수증의 지문과 같을 수 없다. 그래서 «원본 review.md 의 sha256»을
+// 옆 파일 `<id>.sha256.json` 에 함께 적는다 -- 캐시 경유 통과의 출처 그림자가 이 값으로
+// 영수증과 대조한다. ⛔`<id>.md` 의 바이트 · 이름 · 자리는 무변. 옆 파일을 못 써도 캐시 결과는
+// 그대로고(던지지 않는다) 표준 오류에 1줄 남는다.
+function writeCacheSidecar(issueId, reviewText) {
+  try {
+    if (computeReceiptFingerprint === null) {
+      throw new Error("receipt fingerprint function unavailable");
+    }
+    const sidecar = {
+      source_sha256: computeReceiptFingerprint(reviewText),
+      source_path_kind: "local",
+      at: new Date().toISOString(),
+    };
+    writeFileSync(
+      cacheSidecarPath(sharedApprovedEvidencePath(issueId)),
+      JSON.stringify(sidecar, null, 2) + "\n",
+      "utf8",
+    );
+  } catch (err) {
+    console.error(
+      `approval-provenance: failed to write cache sidecar for ${issueId} (cache NOT affected, commit NOT blocked: ${err.message})`,
+    );
+  }
+}
+
+function cacheSidecarPath(cachePath) {
+  return cachePath.replace(/\.md$/i, ".sha256.json");
+}
+
+// ===== HYK-242 «승인 출처 그림자» (신원 축 조각 C · 기록만) =====
+// 검토 기록으로 커밋이 «진짜 승인» 통과할 때마다 `<공유 뿌리>/.harness/approval-provenance.jsonl`
+// 에 줄 1개를 쌓는다: 그 review.md 의 sha256 이 «같은 라운드» REVIEW 소비 영수증의 지문
+// (binding.resultFingerprint)과 같은가 -- MATCH · MISMATCH · NO_RECEIPT. ⛔차단 0: 어떤 값도
+// 통과/거부 · 종료 코드를 바꾸지 않는다(이 함수들은 던지지 않고, 기록이 실패하면 표준 오류 1줄).
+// 지문 함수는 영수증이 쓰는 것과 «같은 함수»를 그대로 쓴다(computeReceiptFingerprint).
+// 같은 라운드 = review.md 의 `task_id:` 줄(검토자 자기 라벨) == 영수증 binding.taskId.
+// ⚠️정직 한계: 이 줄은 «영수증 작성 CLI 를 직접 불러 위조한 영수증»을 못 가른다(영수증 쪽
+// 진위는 이 조각 밖) -- 소비 뒤 review.md 를 고친 경우와 영수증이 없는 경우를 «사후에 보이게»
+// 하는 것까지다.
+const PROVENANCE_FILENAME = "approval-provenance.jsonl";
+const REVIEW_RECEIPT_NAME_RE = /^review-receipt-r(\d+)\.json$/i;
+const TASK_ID_LINE_RE = /^task_id:[ \t]*(\S+)[ \t]*$/m;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function sha8(hex) {
+  return typeof hex === "string" ? hex.slice(0, 8) : null;
+}
+
+// 영수증 폴더에서 «같은 라운드»(taskId 가 같은; review.md 에 task_id 줄이 없으면 아무 라운드)
+// 의 가장 큰 번호 영수증 1개를 고른다. 읽는 것은 binding.taskId · binding.resultFingerprint 뿐.
+function findRoundReceipt(receiptDir, roundTaskId) {
+  if (!existsSync(receiptDir)) return { state: "absent" };
+  let names;
+  try {
+    names = readdirSync(receiptDir);
+  } catch {
+    return { state: "unreadable" };
+  }
+  const numbered = names
+    .map((name) => ({ name, m: REVIEW_RECEIPT_NAME_RE.exec(name) }))
+    .filter((e) => e.m)
+    .sort((a, b) => Number(b.m[1]) - Number(a.m[1]));
+  let sawUnreadable = false;
+  for (const { name } of numbered) {
+    let binding;
+    try {
+      binding = JSON.parse(
+        readFileSync(join(receiptDir, name), "utf8"),
+      ).binding;
+    } catch {
+      sawUnreadable = true;
+      continue;
+    }
+    if (roundTaskId !== null && binding?.taskId !== roundTaskId) continue;
+    if (typeof binding?.resultFingerprint !== "string") {
+      sawUnreadable = true;
+      continue;
+    }
+    return { state: "found", fingerprint: binding.resultFingerprint };
+  }
+  return { state: sawUnreadable ? "unreadable" : "absent" };
+}
+
+// «원본 review.md 의 sha256»: 로컬이면 그 파일 바이트, 공유 캐시면 옆 파일의 source_sha256
+// (옆 파일이 없거나 깨졌으면 캐시 바이트로 내려앉고 그 사실을 사유로 남긴다).
+function resolveReviewSha(reviewPath, reviewText, kind) {
+  if (computeReceiptFingerprint === null) {
+    return { sha: null, reason: "FINGERPRINT_FN_UNAVAILABLE" };
+  }
+  if (kind === "shared-cache") {
+    try {
+      const sidecar = JSON.parse(
+        readFileSync(cacheSidecarPath(reviewPath), "utf8"),
+      );
+      if (SHA256_HEX_RE.test(sidecar?.source_sha256)) {
+        return { sha: sidecar.source_sha256, reason: null };
+      }
+    } catch {
+      // 옆 파일 없음 · 깨짐 -- 아래에서 캐시 바이트로 내려앉는다.
+    }
+    return {
+      sha: computeReceiptFingerprint(reviewText),
+      reason: "SHARED_CACHE_NO_SIDECAR",
+    };
+  }
+  return { sha: computeReceiptFingerprint(reviewText), reason: null };
+}
+
+function buildProvenanceRow({ reviewPath, reviewText, kind, issueIds }) {
+  const reviewSha = resolveReviewSha(reviewPath, reviewText, kind);
+  const roundTaskId = TASK_ID_LINE_RE.exec(reviewText)?.[1] ?? null;
+  const receiptDir =
+    kind === "shared-cache"
+      ? join(mainRepoRoot(), dirname(APPROVED_EVIDENCE_SUBDIR), "receipts")
+      : join(dirname(reviewPath), "receipts");
+  const found = findRoundReceipt(receiptDir, roundTaskId);
+  let relation = "NO_RECEIPT";
+  if (found.state === "found" && reviewSha.sha !== null) {
+    relation = reviewSha.sha === found.fingerprint ? "MATCH" : "MISMATCH";
+  }
+  const reasonByState = {
+    found: "SAME_ROUND_RECEIPT",
+    absent: "NO_SAME_ROUND_RECEIPT",
+    unreadable: "RECEIPT_UNREADABLE",
+  };
+  return {
+    at: new Date().toISOString(),
+    issue_ids: issueIds,
+    review_path_kind: kind,
+    review_sha256_8: sha8(reviewSha.sha),
+    receipt: found.state,
+    receipt_fingerprint_8: sha8(found.fingerprint),
+    relation,
+    reason: reviewSha.reason ?? reasonByState[found.state],
+  };
+}
+
+function recordApprovalProvenance({ reviewPath, defaultReviewPath, message }) {
+  try {
+    const subject = message.split(/\r?\n/, 1)[0] ?? "";
+    const issueIds = [...new Set(subject.match(HYK_TAG_RE_GLOBAL) ?? [])];
+    const kind = reviewPath === defaultReviewPath ? "local" : "shared-cache";
+    const reviewText = readFileSync(reviewPath, "utf8");
+    const row = buildProvenanceRow({ reviewPath, reviewText, kind, issueIds });
+    const dir = join(mainRepoRoot(), dirname(APPROVED_EVIDENCE_SUBDIR));
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, PROVENANCE_FILENAME), JSON.stringify(row) + "\n");
+  } catch (err) {
+    console.error(
+      `approval-provenance: failed to record shadow line (commit NOT blocked: ${err.message})`,
+    );
+  }
+}
+// ===== HYK-242 «승인 출처 그림자» END =====
 
 // HYK-209-install-closure-4: reuse H4-3's identical-snapshot skip
 // (archiveRoundEnvelopeIfNew) instead of calling archiveRoundEnvelope
@@ -416,6 +596,8 @@ if (invokedDirectly) {
         archiveApprovedRound(reviewPath);
         cacheApprovedEvidenceShared(reviewPath, message);
       }
+      // HYK-242: 통과를 돌려주기 «직전» 승인 출처 그림자 줄 1개(기록만 · 차단 0).
+      recordApprovalProvenance({ reviewPath, defaultReviewPath, message });
     }
     process.exit(0);
   } else {

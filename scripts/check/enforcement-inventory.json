@@ -21,7 +21,8 @@
       "failure_exit": 1,
       "uncertain_exit": null,
       "owner": "ORCH",
-      "claude_only": false
+      "claude_only": false,
+      "approval_provenance_note": "HYK-242 (identity axis piece C, shadow only, blocks nothing): every genuine approval pass appends ONE line to `.harness/approval-provenance.jsonl` (same root as the shared evidence cache) saying whether the sha256 of that review.md equals the fingerprint in the same-round REVIEW consumption receipt (MATCH / MISMATCH / NO_RECEIPT); the shared cache also writes `<id>.sha256.json` (source sha256) next to `<id>.md`; the block reason for a missing `role: REVIEW` line now says it is a text check. Pass/block results are unchanged. Honesty: it does NOT stop a receipt forged by calling the receipt-writer CLI directly, a missing receipt only records NO_RECEIPT, and the live gate has not run on Linux CI / Node 20. Test: scripts/check/hyk242-approval-provenance.test.mjs. See docs/enforcement-known-gaps.md gap#112."
     },
     {
       "id": "pre-commit-gitleaks",
