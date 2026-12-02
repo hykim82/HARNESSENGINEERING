@@ -37,6 +37,27 @@ import {
   withTimeoutRetry,
 } from "./child-probe-timeout-policy.mjs";
 
+// HYK-268-caller-shadow-2 (신원 축 조각 B): 소비 «호출자 그림자 기록»이 쓰는 두 모듈
+// (조각 A 판정기 · 좌석 등록부 읽기)은 «정적 import 가 아니라» 로드 때 한 번 선택적으로
+// 불러온다. 이유: 이 파일을 고정 4파일 목록으로 격리 복제하는 변이 시험들(위 헤더
+// 주석 · autoWriteConsumptionReceipt 의 기존 설명)이 5번째 정적 import 때문에 모듈
+// 로드부터 깨지기 때문이다 -- 동적 import 는 못 찾으면 «호출자 값 null + 사유 토큰»으로
+// 내려앉을 뿐 로드를 깨지 않는다. 판정 로직은 복제하지 않는다(relation 은 조각 A 함수가
+// 계산한다).
+let callerShadowDeps = null;
+try {
+  const [identityModule, registryModule] = await Promise.all([
+    import("./actor-identity.mjs"),
+    import("./seat-origin-registry.mjs"),
+  ]);
+  callerShadowDeps = Object.freeze({
+    judgeActorIdentity: identityModule.judgeActorIdentity,
+    readRegistryDiagnostics: registryModule.readRegistryDiagnostics,
+  });
+} catch {
+  callerShadowDeps = null;
+}
+
 export { TIME_AUTHORITY_STATE, MAX_FUTURE_SKEW_MS };
 
 // HYK-183: 결과 파일에 이 표지가 2개 이상이면 어느 것이 최종인지 결정할 수
@@ -4011,6 +4032,184 @@ function resolveAuthShadowContext({
 }
 // ===== HYK-390 + HYK-392 영수증 «진위 그림자 판정» END =====
 
+// ===== HYK-268-caller-shadow-2 소비 «호출자 그림자 기록» (신원 축 조각 B) =====
+// 소비(DONE 경로)가 1건 끝날 때마다 «누가 소비했는가» 를 기록만 한다 -- ⑴ 소비 영수증에
+// `binding` 의 «형제 칸» `caller` ⑵ `<원장>.caller-shadow.jsonl` 에 줄 1개. ⛔차단 0:
+// 어떤 값도 소비의 ok · 사유 · 영수증 binding · 보관 · 종료 코드를 바꾸지 않는다 -- 아래
+// 함수들은 던지지 않고, 기록이 실패하면 «출력 1줄» 로 알린다(조용히 삼키지 않는다).
+// 차단(SELF_ASSIGNEE 거부)은 조각 E 의 몫이고 표지 뒤 · 켜기 = 한용 명시 예다.
+//
+// caller = { pane8 · relation · env_vs_registry · env_role · registry_role · entry · reason }
+//   relation · env_vs_registry · env_role · registry_role 은 조각 A(actor-identity.mjs 의
+//   judgeActorIdentity)가 계산한 값이다 -- 이 파일은 그 판정을 복제하지 않는다. pane8 =
+//   환경 pane key 앞 8자(전체 값은 어디에도 쓰지 않는다). 읽는 환경 값은 `ORCA_PANE_KEY` ·
+//   `HARNESS_ROLE` 둘뿐이다.
+//   entry = 소비를 부른 입구: relay-consume 이 신뢰 원장 결선(configureReceiptAuthEnforceDefaults)
+//   을 한 소비면 relay-consume, 아니면 old-cli(옛 CLI 직접 실행 · 결선 없는 프로세스 안 호출).
+//   reason = 어떤 칸이 null 인 «사유 토큰»(모두 정상이면 null).
+//
+// 원장 경로(= 그림자 줄 파일 · 등록부 폴더의 기준): 입구가 결선한 «신뢰 원장 경로»(trusted)
+// > 호출자가 넘긴 dispatchLedgerPath(param) > 포인터 파일(pointer). ⚠️정직 한계: 옛 입구는
+// 신뢰 경로가 없어 포인터(워커가 쓸 수 있는 파일)가 가리키는 폴더의 등록부 · 원장을 믿는다
+// -- 그림자 줄의 `ledger_source` 가 그 출처를 드러낸다(pointer 줄은 약한 증거다).
+export const CALLER_SHADOW_LEDGER_SUFFIX = ".caller-shadow.jsonl";
+export const CALLER_SHADOW_REGISTRY_FILENAME = "seat-launch-registry.jsonl";
+export const CALLER_SHADOW_ENTRY = Object.freeze({
+  RELAY_CONSUME: "relay-consume",
+  OLD_CLI: "old-cli",
+});
+export const CALLER_SHADOW_REASON = Object.freeze({
+  NO_LEDGER_PATH: "NO_LEDGER_PATH",
+  REGISTRY_ABSENT: "REGISTRY_ABSENT",
+  REGISTRY_UNREADABLE: "REGISTRY_UNREADABLE",
+  IDENTITY_UNAVAILABLE: "IDENTITY_UNAVAILABLE",
+  IDENTITY_DEGRADED: "IDENTITY_DEGRADED",
+});
+
+function callerLedgerOf({ dispatchLedgerPath, harnessDir }) {
+  const trusted = receiptAuthEnforceDefaults.trustedLedgerPath;
+  if (isAuthShadowNonEmptyString(trusted)) {
+    return { path: trusted, source: "trusted" };
+  }
+  const resolved = resolveDispatchLedgerPath(dispatchLedgerPath, harnessDir);
+  if (!isAuthShadowNonEmptyString(resolved)) return null;
+  return {
+    path: resolved,
+    source: dispatchLedgerPath !== undefined ? "param" : "pointer",
+  };
+}
+
+// 등록부 줄 목록. 못 읽으면 records = null + 사유(던지지 않는다).
+function readCallerRegistry(ledger) {
+  if (!ledger) {
+    return { records: null, reason: CALLER_SHADOW_REASON.NO_LEDGER_PATH };
+  }
+  if (callerShadowDeps === null) {
+    return { records: null, reason: CALLER_SHADOW_REASON.IDENTITY_UNAVAILABLE };
+  }
+  const registryPath = join(
+    dirname(ledger.path),
+    CALLER_SHADOW_REGISTRY_FILENAME,
+  );
+  try {
+    if (!existsSync(registryPath)) {
+      return { records: null, reason: CALLER_SHADOW_REASON.REGISTRY_ABSENT };
+    }
+    const { records } = callerShadowDeps.readRegistryDiagnostics(registryPath);
+    return { records, reason: null };
+  } catch {
+    return { records: null, reason: CALLER_SHADOW_REASON.REGISTRY_UNREADABLE };
+  }
+}
+
+function envPane8(env) {
+  const pane =
+    typeof env.ORCA_PANE_KEY === "string" ? env.ORCA_PANE_KEY.trim() : "";
+  return pane.length > 0 ? pane.slice(0, 8) : null;
+}
+
+// caller 칸 1개를 만든다. 조각 A 함수가 없으면(격리 복제 등) relation 계열 칸은 null.
+function buildCallerRecord({ ledger, dispatchRecord, entry, env }) {
+  const registry = readCallerRegistry(ledger);
+  const base = { pane8: envPane8(env), entry };
+  if (callerShadowDeps === null) {
+    return {
+      ...base,
+      relation: null,
+      env_vs_registry: null,
+      env_role: null,
+      registry_role: null,
+      reason: CALLER_SHADOW_REASON.IDENTITY_UNAVAILABLE,
+    };
+  }
+  const verdict = callerShadowDeps.judgeActorIdentity({
+    envPaneKey: env.ORCA_PANE_KEY,
+    envRole: env.HARNESS_ROLE,
+    registryRecords: registry.records ?? [],
+    dispatchRecord,
+  });
+  const usable = registry.records !== null;
+  return {
+    pane8: base.pane8,
+    relation: verdict.relation,
+    env_vs_registry: usable ? verdict.env_vs_registry : null,
+    env_role: verdict.env_role,
+    registry_role: usable ? verdict.registry_role : null,
+    entry,
+    reason:
+      registry.reason ??
+      (verdict.degraded ? CALLER_SHADOW_REASON.IDENTITY_DEGRADED : null),
+  };
+}
+
+function writeCallerShadowLine({ ledger, caller, role, taskId, nowMs }) {
+  if (!ledger) {
+    console.log(
+      `호출자 그림자 기록 생략(${CALLER_SHADOW_REASON.NO_LEDGER_PATH})`,
+    );
+    return;
+  }
+  const row = {
+    shadow_version: 1,
+    ts: new Date(Number.isFinite(nowMs) ? nowMs : Date.now()).toISOString(),
+    role: String(role).toUpperCase(),
+    label: taskId,
+    caller,
+    ledger_source: ledger.source,
+  };
+  appendFileSync(
+    `${ledger.path}${CALLER_SHADOW_LEDGER_SUFFIX}`,
+    `${JSON.stringify(row)}\n`,
+    "utf8",
+  );
+}
+
+// 소비 1건의 호출자 기록을 «준비»한다: caller 칸(영수증에 실을 값)과, 소비가 끝난 뒤
+// 부르는 write()(그림자 줄 1개). 어떤 예외도 소비에 닿지 않는다.
+function prepareCallerShadow({
+  role,
+  taskId,
+  harnessDir,
+  dispatchLedgerPath,
+  callerSink,
+  nowMs,
+  env = process.env,
+}) {
+  let caller;
+  let ledger = null;
+  try {
+    ledger = callerLedgerOf({ dispatchLedgerPath, harnessDir });
+    caller = buildCallerRecord({
+      ledger,
+      dispatchRecord: resolveLatestDispatchRecord(
+        callerSink?.matchRecords ?? [],
+      ),
+      entry:
+        typeof receiptAuthEnforceDefaults.judgeFlag === "function"
+          ? CALLER_SHADOW_ENTRY.RELAY_CONSUME
+          : CALLER_SHADOW_ENTRY.OLD_CLI,
+      env,
+    });
+  } catch (err) {
+    console.error(`호출자 그림자 기록 실패(${err?.code ?? "PREPARE_FAILED"})`);
+    return { caller: undefined, write() {} };
+  }
+  return {
+    caller,
+    write() {
+      try {
+        writeCallerShadowLine({ ledger, caller, role, taskId, nowMs });
+      } catch (err) {
+        console.error(
+          `호출자 그림자 기록 실패(${err?.code ?? "WRITE_FAILED"})`,
+        );
+      }
+    },
+  };
+}
+
+// ===== HYK-268-caller-shadow-2 END =====
+
 // HYK-434-lint-1: extracted from checkRelayHandshake (same ESLint max-lines-
 // per-function reason as this file's other HYK-257-done-stamp-lint-1/
 // HYK-398 extractions) -- composes the two rejecting checks that sit at this
@@ -4031,6 +4230,7 @@ function resolveDispatchAndG1Verdict({
   judgedRegion,
   authShadow,
   authEnforce,
+  callerSink,
 }) {
   const dispatchRecordVerdict = resolveDispatchRecordExistence({
     role,
@@ -4040,6 +4240,9 @@ function resolveDispatchAndG1Verdict({
     harnessDir,
   });
   if (!dispatchRecordVerdict.ok) return dispatchRecordVerdict;
+  // HYK-268-caller-shadow-2: 호출자 기록이 «배정 기록»(소비가 방금 읽은 줄)을 다시 읽지
+  // 않게 넘겨 둔다 -- 기록 전용(반환값 · 사유 · 흐름 무변).
+  callerSink.matchRecords = dispatchRecordVerdict.matchRecords ?? [];
 
   // HYK-390/HYK-392 그림자 판정: 387 존재 축 «뒤», G1 대조 «앞». 기록한다.
   // 표지(receipt-auth-enforce.json)가 «꺼짐»이면(기본) 반환값 · 사유 · 흐름을 바꾸지
@@ -4073,6 +4276,47 @@ function resolveDispatchAndG1Verdict({
   if (!g1Verdict.ok) return g1Verdict;
 
   return null;
+}
+
+// HYK-268-caller-shadow-2: checkRelayHandshake 의 «검문을 다 통과한 뒤» 꼬리를 그대로
+// 옮겨 왔다(max-lines-per-function 상한 · 같은 호출 · 같은 순서 · 같은 반환). 보탠 것은
+// 호출자 기록 둘뿐이다 -- caller 칸은 영수증에 실리고, 그림자 줄은 완료 부작용이 거부 없이
+// 끝난 «뒤»(거부되지 않은 소비 1건당 1줄)에 쓴다. 어느 쪽도 반환값을 바꾸지 않는다.
+// (위치: 진위 거부 갈래(resolveDispatchAndG1Verdict) «뒤» -- 소스 순서 시험이 거부 판정 호출이
+// 완료 부작용 호출보다 앞서는 것을 고정한다.)
+function completeConsumption({
+  role,
+  harnessDir,
+  core,
+  dispatchLedgerPath,
+  dispatchId,
+  callerSink,
+  nowMs,
+}) {
+  const { taskContent, resultContent, droppedMatch, doneMatch } = core;
+  const callerShadow = prepareCallerShadow({
+    role,
+    taskId: core.taskId,
+    harnessDir,
+    dispatchLedgerPath,
+    callerSink,
+    nowMs,
+  });
+  const sideEffectVerdict = runCompletionSideEffects({
+    role,
+    harnessDir,
+    taskId: core.taskId,
+    taskContent,
+    resultContent,
+    droppedMatch,
+    doneMatch,
+    dispatchId,
+    caller: callerShadow.caller,
+  });
+  if (sideEffectVerdict) return sideEffectVerdict;
+  callerShadow.write();
+
+  return { ok: true, reason: `relay handshake ok for ${core.taskId}` };
 }
 
 // HYK-257-done-stamp-lint-1: extracted from checkRelayHandshake (same
@@ -4637,6 +4881,7 @@ function runCompletionSideEffects({
   droppedMatch,
   doneMatch,
   dispatchId,
+  caller,
 }) {
   // HYK-257-done-stamp-3 §2 범위1 (로그 수명): this round is now confirmed
   // complete (every prior check passed) -- close out this generation's
@@ -4764,6 +5009,7 @@ function runCompletionSideEffects({
     taskArchived,
     admissionReturned,
     recordOutcome,
+    caller,
   });
 
   // HYK-419-wire-1 §2⑵: 모든 완료 후속효과의 결과가 나온 뒤, 그리고 이
@@ -5054,6 +5300,7 @@ export function checkRelayHandshake({
   authShadowOptions,
 }) {
   const authEnforce = resolveAuthEnforce();
+  const callerSink = {};
   const core = resolveHandshakeCore({ role, harnessDir, now, dispatchId });
   if (!core.ok) return core.verdict;
   const {
@@ -5148,22 +5395,19 @@ export function checkRelayHandshake({
     judgedRegion,
     authShadow: { now, orcaDispatchLookup, authShadowOptions },
     authEnforce,
+    callerSink,
   });
   if (dispatchAndG1Verdict) return dispatchAndG1Verdict;
 
-  const sideEffectVerdict = runCompletionSideEffects({
+  return completeConsumption({
     role,
     harnessDir,
-    taskId: core.taskId,
-    taskContent,
-    resultContent,
-    droppedMatch,
-    doneMatch,
+    core,
+    dispatchLedgerPath,
     dispatchId,
+    callerSink,
+    nowMs: now,
   });
-  if (sideEffectVerdict) return sideEffectVerdict;
-
-  return { ok: true, reason: `relay handshake ok for ${core.taskId}` };
 }
 
 // HYK-224-2R §3 옵션3, rewired HYK-227 §2 -- best-effort spawn of the
@@ -5498,6 +5742,7 @@ function autoWriteConsumptionReceipt({
   taskArchived,
   admissionReturned,
   recordOutcome,
+  caller,
 }) {
   const isReview = isReviewFamilyRole(role);
   const ledgerRecorded = isReview ? recordOutcome.ok : undefined;
@@ -5540,6 +5785,7 @@ function autoWriteConsumptionReceipt({
     binding,
     effects,
     verdictLineCount,
+    caller,
   });
 }
 
@@ -5562,15 +5808,20 @@ function spawnConsumptionReceiptWriter({
   binding,
   effects,
   verdictLineCount,
+  caller,
 }) {
   try {
     const writerPath = join(
       dirname(fileURLToPath(new URL(import.meta.url))),
       "consumption-receipt-writer.mjs",
     );
+    // HYK-268-caller-shadow-2: `caller` 는 binding 의 «형제 칸»이다(binding 안에 넣지
+    // 않는다 -- 지문 · 배달 검문소 대조 무변). 값이 없으면 JSON 에서 빠져 영수증은
+    // 이전과 같은 모양이다.
     const payload = JSON.stringify({
       role,
       binding,
+      caller,
       effects,
       verdictLineCount,
     });

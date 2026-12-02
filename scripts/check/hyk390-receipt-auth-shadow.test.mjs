@@ -700,8 +700,10 @@ test("(파일) append-only: 두 번 소비하면 두 줄, 앞 줄 바이트 불�
   const after2 = readdirSync(w.ctrl).sort();
   assert.deepEqual(
     after2.filter((n) => !before.includes(n)),
-    ["receipts.jsonl" + SHADOW_SUFFIX],
-    "새 파일은 그림자 기록 1개",
+    // HYK-268-caller-shadow-2: 소비 1건은 이제 원장 옆에 «호출자 그림자»(.caller-shadow.jsonl)
+    // 도 쌓는다 -- 정확한 목록(진위 그림자 + 호출자 그림자)으로 고정한다(낯선 파일 0).
+    ["receipts.jsonl" + SHADOW_SUFFIX, "receipts.jsonl.caller-shadow.jsonl"],
+    "새 파일은 진위 그림자 1개 + 호출자 그림자 1개",
   );
   for (const n of after2) {
     assert.notEqual(n.toLowerCase(), "watch", "watch 폴더를 만들지 않는다");
