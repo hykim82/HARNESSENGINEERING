@@ -1350,6 +1350,11 @@ export const ENFORCEMENT_CHECK_FILES = [
   // "0건"으로 보고해도 실제 설치 대상에서는 ENOENT였다 -- coder.md §2 ⓑ 표
   // 참조.
   "seat-proof-wrapper-canonical.json",
+  // seat-proof-wrapper-shape.test.mjs 신정본1~3 read these two fixtures BY
+  // PATH (readFileSync, not a static import) -- HYK-507 PR #402 CI red:
+  // absent on an installed target they were ENOENT.
+  "fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
+  "fixtures/control-room-dispatch-worker-2026-12-01-hyk507-judge-root-applied.ps1.txt",
   "hyk400-receiver-probe-runner.mjs",
   "fixtures/hyk400-hostile-different-meaning.mjs.txt",
   "fixtures/hyk400-hostile-hang.mjs.txt",

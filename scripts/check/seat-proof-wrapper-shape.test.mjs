@@ -40,6 +40,38 @@ const CANONICAL_PATH = fileURLToPath(
 );
 const CANONICAL = JSON.parse(readFileSync(CANONICAL_PATH, "utf8"));
 
+// HYK-507-canonical-fp-2 (판정 1258 3-2 · 정본 승계): the repo's pinned
+// fingerprint moved to 64e900c5 (the HYK-507 HOLD :604 / :640 applied body).
+// FIXED_FUNCTION_TEXT -- and every bypass / safe / limitation form built on
+// it -- is the 910dfbcd-era body, which the real behavioral harness (actual
+// pwsh run) can still execute standalone. So every cell below that uses
+// FIXED_FUNCTION_TEXT as "the canonical text" keeps its meaning by judging
+// against the OLD canonical, pinned by hand in a temp json (OLD_CANONICAL /
+// OLD_CANONICAL_PATH) -- the same injected-canonical argument those cells
+// already pass. Only the live-file cell at the bottom reads the real
+// seat-proof-wrapper-canonical.json (`CANONICAL` above), unchanged.
+const OLD_CANONICAL_SHA256 =
+  "910dfbcd0527f74b29b508981bfcd982afbc67153da86abb02043b036f007156";
+const OLD_CANONICAL_DIR = mkdtempSync(
+  join(tmpdir(), "seat-proof-old-canonical-"),
+);
+const OLD_CANONICAL_PATH = join(
+  OLD_CANONICAL_DIR,
+  "old-canonical-910dfbcd.json",
+);
+writeFileSync(
+  OLD_CANONICAL_PATH,
+  JSON.stringify({
+    functionName: "Invoke-SeatProofGate",
+    sha256: OLD_CANONICAL_SHA256,
+  }),
+  "utf8",
+);
+process.on("exit", () => {
+  rmSync(OLD_CANONICAL_DIR, { recursive: true, force: true });
+});
+const OLD_CANONICAL = JSON.parse(readFileSync(OLD_CANONICAL_PATH, "utf8"));
+
 // review r1 §2-4 P2: this checker's own local anchor for the live control
 // room file. Not a fixture -- read at test time, so it always reflects
 // whatever the live wrapper currently says (see the live-file test below).
@@ -80,7 +112,7 @@ function runCli(args) {
 test("정본1: 정본 지문과 일치하는 문면 -> OK", async () => {
   const result = await judgeSeatProofWrapperCanonical(
     FIXED_FUNCTION_TEXT,
-    CANONICAL,
+    OLD_CANONICAL,
   );
   assert.deepEqual(result, { verdict: "OK" });
 });
@@ -91,7 +123,10 @@ test("정본2: 정본 지문에서 한 글자만 달라도 -> BROKEN/CANONICAL_M
     "return $gateExit ",
   );
   assert.notEqual(oneCharOff, FIXED_FUNCTION_TEXT);
-  const result = await judgeSeatProofWrapperCanonical(oneCharOff, CANONICAL);
+  const result = await judgeSeatProofWrapperCanonical(
+    oneCharOff,
+    OLD_CANONICAL,
+  );
   assert.equal(result.verdict, "BROKEN");
   assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
 });
@@ -99,7 +134,7 @@ test("정본2: 정본 지문에서 한 글자만 달라도 -> BROKEN/CANONICAL_M
 test("정본3: 오늘의 결함 실물 문면(uncaptured) -> BROKEN/CANONICAL_MISMATCH (모양이 아니라 지문으로 잡는다)", async () => {
   const result = await judgeSeatProofWrapperCanonical(
     BROKEN_FUNCTION_TEXT,
-    CANONICAL,
+    OLD_CANONICAL,
   );
   assert.equal(result.verdict, "BROKEN");
   assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
@@ -138,13 +173,16 @@ test("정본6: canonical 인자 자체가 없으면 -> BROKEN/CANONICAL_MISSING 
 
 test("정본7: CRLF 줄바꿈 + 들여쓰기 흔들림에도 정본 문면은 여전히 OK (정규화는 CRLF->LF만)", async () => {
   const crlfFixed = FIXED_FUNCTION_TEXT.replace(/\n/g, "\r\n");
-  const result = await judgeSeatProofWrapperCanonical(crlfFixed, CANONICAL);
+  const result = await judgeSeatProofWrapperCanonical(crlfFixed, OLD_CANONICAL);
   assert.deepEqual(result, { verdict: "OK" });
 });
 
 test("정본8: 들여쓰기만 바뀌어도(정규화 범위 밖) -> BROKEN/CANONICAL_MISMATCH", async () => {
   const reindented = FIXED_FUNCTION_TEXT.replace(/^ {2}/gm, "\t\t");
-  const result = await judgeSeatProofWrapperCanonical(reindented, CANONICAL);
+  const result = await judgeSeatProofWrapperCanonical(
+    reindented,
+    OLD_CANONICAL,
+  );
   assert.equal(result.verdict, "BROKEN");
   assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
 });
@@ -157,7 +195,7 @@ test("정본9: 중복 정의여도 마지막(살아있는) 정의만 지문으�
   ].join("\n");
   const result = await judgeSeatProofWrapperCanonical(
     brokenFirstThenFixed,
-    CANONICAL,
+    OLD_CANONICAL,
   );
   assert.deepEqual(result, { verdict: "OK" });
 });
@@ -168,7 +206,10 @@ test("정본9: 중복 정의여도 마지막(살아있는) 정의만 지문으�
 
 for (const form of BYPASS_FORMS) {
   test(`우회 ${form.id} (${form.label}): 지문 불일치 -> BROKEN/CANONICAL_MISMATCH`, async () => {
-    const result = await judgeSeatProofWrapperCanonical(form.text, CANONICAL);
+    const result = await judgeSeatProofWrapperCanonical(
+      form.text,
+      OLD_CANONICAL,
+    );
     assert.equal(result.verdict, "BROKEN");
     assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
   });
@@ -193,7 +234,10 @@ test("우회 9종이 서로 다른 텍스트이고 정본과도 다름을 확인
 
 for (const form of KNOWN_LIMITATION_FORMS) {
   test(`알려진 한계 ${form.id} (${form.label}): 함수가 실제로는 정의되지 않는데도 지문은 정본과 같아 -> OK(변경 없음) -- 버그 아님, 문서화된 한계`, async () => {
-    const result = await judgeSeatProofWrapperCanonical(form.text, CANONICAL);
+    const result = await judgeSeatProofWrapperCanonical(
+      form.text,
+      OLD_CANONICAL,
+    );
     assert.deepEqual(
       result,
       { verdict: "OK" },
@@ -282,7 +326,7 @@ for (const form of BYPASS_FORMS) {
       assert.equal(shape.verdict, "BROKEN");
     }
 
-    const combined = await judgeSeatProofWrapper(form.text, CANONICAL);
+    const combined = await judgeSeatProofWrapper(form.text, OLD_CANONICAL);
     assert.equal(
       combined.verdict,
       "BROKEN",
@@ -309,7 +353,10 @@ for (const form of BYPASS_FORMS) {
 // records the CURRENT accurate expectation so it stops asserting something
 // no longer true of the real pinned body.
 test("종합: 정본 문면은 verdict OK -- 모양 진단은 알려진 오탐(UNCAPTURED_GATE_OUTPUT, HYK-271 모달체크 호출을 | ForEach-Object { Write-Host } 폐기로 인식 못함)", async () => {
-  const combined = await judgeSeatProofWrapper(FIXED_FUNCTION_TEXT, CANONICAL);
+  const combined = await judgeSeatProofWrapper(
+    FIXED_FUNCTION_TEXT,
+    OLD_CANONICAL,
+  );
   assert.equal(combined.verdict, "OK");
   assert.equal(combined.diagnostic.verdict, "BROKEN");
   assert.equal(combined.diagnostic.reasonCode, "UNCAPTURED_GATE_OUTPUT");
@@ -330,7 +377,7 @@ for (const form of SAFE_FORMS) {
 
     const canonical = await judgeSeatProofWrapperCanonical(
       form.text,
-      CANONICAL,
+      OLD_CANONICAL,
     );
     assert.equal(canonical.verdict, "BROKEN");
     assert.equal(canonical.reasonCode, "CANONICAL_MISMATCH");
@@ -462,7 +509,12 @@ test("CLI: 정본 문면 파일(+실제 canonical.json) -> WRAPPER_CHANGED: NO +
   withFixtureDir((dir) => {
     const path = join(dir, "fixed.ps1");
     writeFileSync(path, FIXED_FUNCTION_TEXT, "utf8");
-    const result = runCli(["--script", path]);
+    const result = runCli([
+      "--script",
+      path,
+      "--canonical",
+      OLD_CANONICAL_PATH,
+    ]);
     assert.equal(result.status, 0);
     assert.match(result.stdout, /^WRAPPER_CHANGED: NO$/m);
   });
@@ -472,7 +524,12 @@ test("CLI: 결함 문면 파일 -> WRAPPER_CHANGED: YES reason=CANONICAL_MISMATC
   withFixtureDir((dir) => {
     const path = join(dir, "broken.ps1");
     writeFileSync(path, BROKEN_FUNCTION_TEXT, "utf8");
-    const result = runCli(["--script", path]);
+    const result = runCli([
+      "--script",
+      path,
+      "--canonical",
+      OLD_CANONICAL_PATH,
+    ]);
     assert.equal(result.status, 2);
     assert.match(
       result.stdout,
@@ -485,7 +542,12 @@ test("CLI: 우회 표기 파일도 -> WRAPPER_CHANGED: YES reason=CANONICAL_MISM
   withFixtureDir((dir) => {
     const path = join(dir, "bypass.ps1");
     writeFileSync(path, BYPASS_FORMS[6].text, "utf8"); // form 7: 괄호식, 모양진단은 OK인 형태
-    const result = runCli(["--script", path]);
+    const result = runCli([
+      "--script",
+      path,
+      "--canonical",
+      OLD_CANONICAL_PATH,
+    ]);
     assert.equal(result.status, 2);
     assert.match(
       result.stdout,
@@ -498,7 +560,12 @@ test("CLI: 알려진 한계 표기(here-string) -> 지문은 정본과 같아 WR
   withFixtureDir((dir) => {
     const path = join(dir, "limit.ps1");
     writeFileSync(path, KNOWN_LIMITATION_FORMS[0].text, "utf8");
-    const result = runCli(["--script", path]);
+    const result = runCli([
+      "--script",
+      path,
+      "--canonical",
+      OLD_CANONICAL_PATH,
+    ]);
     assert.equal(result.status, 0);
     assert.match(result.stdout, /^WRAPPER_CHANGED: NO$/m);
   });
@@ -561,6 +628,74 @@ test("CLI: 커스텀 --canonical 로 다른 정본 지정 가능 -- 그 지문�
     assert.equal(result.status, 0);
     assert.match(result.stdout, /^WRAPPER_CHANGED: NO$/m);
   });
+});
+
+// ---------------------------------------------------------------------
+// HYK-507-canonical-fp-2 (판정 1258 · 정본 승계): 새 정본 64e900c5 를 «실제
+// canonical.json» 으로 못 박는 칸들. 위의 정본 칸들은 옛 정본(910dfbcd)을
+// 임시 json 으로 따로 못 박아 뜻을 그대로 유지하고, 여기서는 실제 정본이
+// HOLD 두 단위(:604 · :640) 적용 고정 사본과만 일치함을 값으로 확인한다.
+// 기대값(지문 hex)은 손으로 적은 값이다(프로덕션 함수로 만들지 않는다).
+// ---------------------------------------------------------------------
+
+const NEW_CANONICAL_SHA256 =
+  "64e900c56547bc5540177e030edc20b689d25583913e1e678687507b7c46f76e";
+const fixturePath = (name) =>
+  fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+const HOLD_APPLIED_FIXTURE_PATH = fixturePath(
+  "control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
+);
+const PRE_HOLD_FIXTURE_PATH = fixturePath(
+  "control-room-dispatch-worker-2026-12-01-hyk507-judge-root-applied.ps1.txt",
+);
+
+test("신정본1: 실제 canonical.json 의 sha256 은 손으로 적은 64e900c5 이고 · HOLD 적용 고정 사본은 그 정본과 일치 -> OK (CLI 도 WRAPPER_CHANGED: NO + exit 0)", async () => {
+  assert.equal(CANONICAL.sha256, NEW_CANONICAL_SHA256);
+  const text = readFileSync(HOLD_APPLIED_FIXTURE_PATH, "utf8");
+  assert.deepEqual(await judgeSeatProofWrapperCanonical(text, CANONICAL), {
+    verdict: "OK",
+  });
+  const cli = runCli(["--script", HOLD_APPLIED_FIXTURE_PATH]);
+  assert.equal(cli.status, 0);
+  assert.match(cli.stdout, /^WRAPPER_CHANGED: NO$/m);
+});
+
+test("신정본2: HOLD 를 적용하지 않은 옛 본문(고정 사본 · FIXED_FUNCTION_TEXT)은 실제 정본과 CANONICAL_MISMATCH -- 실제 정본이 옛 값으로 되돌아가면 이 칸이 빨강", async () => {
+  const preHold = readFileSync(PRE_HOLD_FIXTURE_PATH, "utf8");
+  for (const text of [preHold, FIXED_FUNCTION_TEXT]) {
+    const result = await judgeSeatProofWrapperCanonical(text, CANONICAL);
+    assert.equal(result.verdict, "BROKEN");
+    assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
+  }
+  const cli = runCli(["--script", PRE_HOLD_FIXTURE_PATH]);
+  assert.equal(cli.status, 2);
+  assert.match(cli.stdout, /^WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH$/m);
+  const both = `${cli.stdout}\n${cli.stderr}`;
+  assert.ok(both.includes(`expected sha256=${NEW_CANONICAL_SHA256}`), both);
+  assert.ok(both.includes(`actual sha256=${OLD_CANONICAL_SHA256}`), both);
+});
+
+test("신정본3: HOLD 적용 고정 사본 + 옛 정본(임시 json) -> WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH, expected=910dfbcd · actual=64e900c5 (두 지문은 서로 다른 본문을 못 박는다)", () => {
+  const cli = runCli([
+    "--script",
+    HOLD_APPLIED_FIXTURE_PATH,
+    "--canonical",
+    OLD_CANONICAL_PATH,
+  ]);
+  assert.equal(cli.status, 2);
+  assert.match(cli.stdout, /^WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH$/m);
+  const both = `${cli.stdout}\n${cli.stderr}`;
+  assert.ok(both.includes(`expected sha256=${OLD_CANONICAL_SHA256}`), both);
+  assert.ok(both.includes(`actual sha256=${NEW_CANONICAL_SHA256}`), both);
+});
+
+test("신정본4: 기준 문면 FIXED_FUNCTION_TEXT 자체는 옛 정본(손으로 적은 910dfbcd)의 본문 그대로다 -- 정본 칸들의 기준이 조용히 바뀌지 않는다", () => {
+  const fp = computeCanonicalFingerprint(FIXED_FUNCTION_TEXT);
+  assert.ok(!fp.error);
+  assert.equal(
+    createHash("sha256").update(fp.liveBody, "utf8").digest("hex"),
+    OLD_CANONICAL_SHA256,
+  );
 });
 
 // ---------------------------------------------------------------------

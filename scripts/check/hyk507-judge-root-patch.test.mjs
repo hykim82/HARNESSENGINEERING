@@ -438,12 +438,25 @@ function runNodeCli(args) {
     env: { ...process.env, TZ: "UTC" },
   });
 }
+// HYK-507-canonical-fp-2 (판정 1258 3-2): 저장소 정본이 HOLD 적용본(64e900c5)으로
+// 바뀌었다. 이 시험은 «:604 · :640 을 안 건드린 사본은 래퍼 모양 NO · 적용하면
+// YES» 라는 뜻(= 옛 정본을 전제한 단언)을 그대로 두려고, 옛 정본(손으로 적은
+// 910dfbcd)을 임시 json 으로 따로 못 박아 `--canonical` 로 넘긴다(검사기가 이미
+// 받는 인자 -- 코드 변경 0). 둘째 인자 = 그 임시 json 경로.
+const OLD_CANONICAL_SHA256 =
+  "910dfbcd0527f74b29b508981bfcd982afbc67153da86abb02043b036f007156";
 function withTempScript(text, fn) {
   const dir = mkdtempSync(join(tmpdir(), "hyk507-static-"));
   try {
     const p = join(dir, "dispatch-worker.ps1");
     writeFileSync(p, text, "utf8");
-    return fn(p);
+    const oldCanonicalPath = join(dir, "old-canonical-910dfbcd.json");
+    writeFileSync(
+      oldCanonicalPath,
+      JSON.stringify({ sha256: OLD_CANONICAL_SHA256 }),
+      "utf8",
+    );
+    return fn(p, oldCanonicalPath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -458,8 +471,14 @@ test("정적 검사기 양립: 1단계 · 1+2단계 적용 사본은 래퍼 모�
     ["stage1", c.dwS1],
     ["stage1+2", c.dwAll],
   ]) {
-    withTempScript(text, (p) => {
-      const shape = runNodeCli([SHAPE_CLI, "--script", p]);
+    withTempScript(text, (p, oldCanonicalPath) => {
+      const shape = runNodeCli([
+        SHAPE_CLI,
+        "--script",
+        p,
+        "--canonical",
+        oldCanonicalPath,
+      ]);
       assert.match(
         shape.stdout,
         /WRAPPER_CHANGED: NO/,
@@ -474,8 +493,14 @@ test("정적 검사기 양립: 1단계 · 1+2단계 적용 사본은 래퍼 모�
 
 test("보류 근거(실측): :604 · :640 까지 적용하면 WRAPPER_CHANGED: YES · 새 지문 = 보류 문서에 적힌 값 · 인자 계약은 그래도 ALL_OK", () => {
   const c = chain();
-  withTempScript(c.dwFull18, (p) => {
-    const shape = runNodeCli([SHAPE_CLI, "--script", p]);
+  withTempScript(c.dwFull18, (p, oldCanonicalPath) => {
+    const shape = runNodeCli([
+      SHAPE_CLI,
+      "--script",
+      p,
+      "--canonical",
+      oldCanonicalPath,
+    ]);
     assert.match(
       shape.stdout,
       /WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH/,
@@ -496,10 +521,79 @@ test("보류 근거(실측): :604 · :640 까지 적용하면 WRAPPER_CHANGED: Y
   const only604 = units("hold").filter((u) => u.id.includes("-604-"));
   const r = applyPatchUnits(only604, c.dwAll);
   assert.equal(r.ok, true);
-  withTempScript(r.result, (p) => {
-    const shape = runNodeCli([SHAPE_CLI, "--script", p]);
+  withTempScript(r.result, (p, oldCanonicalPath) => {
+    const shape = runNodeCli([
+      SHAPE_CLI,
+      "--script",
+      p,
+      "--canonical",
+      oldCanonicalPath,
+    ]);
     assert.match(shape.stdout, /WRAPPER_CHANGED: YES/);
   });
+});
+
+// ───────────── 정본 승계 (HYK-507-canonical-fp-2 · 판정 1258) ─────────────
+// 위 두 칸은 «옛 정본을 임시 json 으로 따로 못 박은» 뜻 그대로의 칸이다. 아래는
+// 실제 저장소 정본(canonical.json = 64e900c5)과 새 고정 사본의 관계를 못 박는다.
+// 기대값(지문 hex · 고정 사본 sha)은 손으로 적은 값이다.
+const HOLD_APPLIED_FIXTURE =
+  "control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt";
+const HOLD_APPLIED_FIXTURE_SHA =
+  "68e9726ef5190a180f408210695806442ca17e8992604f97d0774969b1b654fa";
+
+test("정본 승계1: 새 고정 사본 = 문서 체인(1단계 → 2단계 → HOLD) 적용 결과 바이트 그대로 · SHA-256 고정 · LF · 실제 canonical.json 에서 WRAPPER_CHANGED: NO · 인자 계약 ALL_OK", () => {
+  const c = chain();
+  const fixture = fx(HOLD_APPLIED_FIXTURE);
+  assert.equal(c.dwFull18, fixture, "새 고정 사본 = 적용 도구 출력(손질 0)");
+  assert.equal(sha(fixture), HOLD_APPLIED_FIXTURE_SHA);
+  assert.ok(fixture.indexOf("\r") === -1, "고정 사본은 LF 정규화본");
+  assert.ok(doc(DOC.hold).includes(HOLD_NEW_CANONICAL_SHA));
+  withTempScript(fixture, (p) => {
+    const shape = runNodeCli([SHAPE_CLI, "--script", p]);
+    assert.equal(shape.status, 0, `${shape.stdout}\n${shape.stderr}`);
+    assert.match(shape.stdout, /^WRAPPER_CHANGED: NO$/m);
+    const contract = runNodeCli([CONTRACT_CLI, "--script", p]);
+    assert.equal(contract.status, 0, contract.stdout);
+    assert.match(contract.stdout, /dispatch-arg-contract: ALL_OK/);
+  });
+});
+
+test("정본 승계2: 실제 정본(64e900c5)에서 HOLD 를 적용하지 않은 사본(전 · 1단계 · 1+2단계)과 한 단위만 적용한 사본(:604 만 · :640 만)은 WRAPPER_CHANGED: YES -- 둘 다 적용해야 일치한다", () => {
+  const c = chain();
+  const hold = units("hold");
+  const only604 = applyPatchUnits(
+    hold.filter((u) => u.id.includes("-604-")),
+    c.dwAll,
+  );
+  const only640 = applyPatchUnits(
+    hold.filter((u) => u.id.includes("-640-")),
+    c.dwAll,
+  );
+  assert.equal(only604.ok, true);
+  assert.equal(only640.ok, true);
+  for (const [name, text] of [
+    ["before", c.dwBefore],
+    ["stage1", c.dwS1],
+    ["stage1+2", c.dwAll],
+    ["only604", only604.result],
+    ["only640", only640.result],
+  ]) {
+    withTempScript(text, (p) => {
+      const shape = runNodeCli([SHAPE_CLI, "--script", p]);
+      assert.equal(shape.status, 2, `${name}: ${shape.stdout}`);
+      assert.match(
+        shape.stdout,
+        /WRAPPER_CHANGED: YES reason=CANONICAL_MISMATCH/,
+        name,
+      );
+      const both = `${shape.stdout}\n${shape.stderr}`;
+      assert.ok(
+        both.includes(`expected sha256=${HOLD_NEW_CANONICAL_SHA}`),
+        `${name}: ${both}`,
+      );
+    });
+  }
 });
 
 // ───────────── ⑶ 행동: 패치가 만든 블록을 pwsh 로 부분 구동 ─────────────

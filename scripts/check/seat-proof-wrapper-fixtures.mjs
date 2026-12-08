@@ -15,6 +15,16 @@
 // curated snapshot, not a live read of the control room file -- see
 // seat-proof-wrapper-shape.test.mjs's "실물" test for the actual live-file
 // comparison.
+//
+// HYK-507-canonical-fp-2 (판정 1258 · 정본 승계): the repo's pinned
+// fingerprint is now the HYK-507 HOLD-applied body (64e900c5, see
+// scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-
+// hold-applied.ps1.txt). This text deliberately stays the 910dfbcd-era
+// (HYK-271 wire applied) body: the behavioral tests run it standalone in a
+// real pwsh, and the HOLD-applied body calls a helper (Get-JudgeCli) that is
+// defined elsewhere in the delivery script. It is therefore NOT a registered
+// copy any more (MENTION_BASELINE role "reference", history); the tests that
+// use it judge it against the OLD canonical, pinned by hand in a temp json.
 
 export const FIXED_FUNCTION_TEXT = [
   "function Invoke-SeatProofGate([string]$dispatchId) {",

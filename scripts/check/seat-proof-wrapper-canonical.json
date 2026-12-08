@@ -1,10 +1,10 @@
 {
   "functionName": "Invoke-SeatProofGate",
-  "sha256": "910dfbcd0527f74b29b508981bfcd982afbc67153da86abb02043b036f007156",
-  "measuredAt": "2026-09-01 19:26:28 KST",
-  "measuredFrom": "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt (라이브 무접촉 -- HYK-415-canonical-sync-1 라운드가 §0-A 비타협에 따라 저장소 픽스처만으로 재측정. 이 픽스처는 ORCH 실측 SHA-256 88AEAD564559C1E7214AA8EEFBDF369EF366173C4EC0F89C42F696EF56D2C615 · 725줄과 바이트 동일하다고 확인됨 -- 이 라운드가 직접 재계산해 반증하지 못함/일치 확인)",
-  "wholeFileSha256AtMeasurement": "88aead564559c1e7214aa8eefbdf369ef366173c4ec0f89c42f696ef56d2c615",
-  "basis": "HYK-271 결선(docs/control-room-patches/HYK-271-wire-modal-check.md) 적용 -- ORCH가 2026-09-01 관제실 라이브 dispatch-worker.ps1에 사이드카 모달 검사기 호출 1줄(+8 물리줄, 주석 포함)을 Invoke-SeatProofGate 함수 본문 안(기존 seat-proof CLI 호출 출력 처리 줄 직후, return $gateExit 직전)에 삽입해 이미 적용했다. 저장소 정본 지문이 그 적용을 못 박고 있지 않아 로컬 전체 러너가 빨갛게 됐고(HYK-411 소비 게이트 발동 -> 롤백, coder-task.md §0-C 실사고) 이 라운드가 그 지문을 새 값으로 동기화한다. 오늘 사고 경위: 관제실 먼저 변경 -> 저장소 정본 갱신 없음 -> 로컬 RED -> HYK-411 게이트가 소비 차단 -> 롤백 -> 이 라운드가 재적용(지문 동기화)한다.",
+  "sha256": "64e900c56547bc5540177e030edc20b689d25583913e1e678687507b7c46f76e",
+  "measuredAt": "2026-12-08 13:12:00 KST",
+  "measuredFrom": "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt (라이브 무접촉 -- HYK-507-canonical-fp-2 라운드가 docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md 의 두 단위를 기존 고정 사본 control-room-dispatch-worker-2026-12-01-hyk507-judge-root-applied.ps1.txt 에 적용 도구(applyControlRoomPatch)로 적용한 결과 바이트 그대로. 이 사본의 함수 본문 지문은 HOLD 문서 §4 값 64e900c5 와 같다)",
+  "wholeFileSha256AtMeasurement": "68e9726ef5190a180f408210695806442ca17e8992604f97d0774969b1b654fa",
+  "basis": "HYK-507 HOLD 두 단위(:604 · :640) 적용본으로 정본 승계 -- 좌석 증명 래퍼 함수 본문 안의 두 곳(`$gateCliPath` 판정 경로 :604 · 모달 검사기 호출 :640)이 작업자 워크트리 판본이 아니라 본체(판정 코드 «본체 판본») 판본을 가리키도록 바뀐 본문의 지문이다. 적용 시점은 이 PR 병합 · 본체 ff 뒤 ORCH 가 라이브 HOLD 를 적용하는 때이며 그 전까지 라이브 지문은 옛 값(910dfbcd, HYK-271 결선 적용본)이라 로컬 실물 시험 칸이 빨갛다(기대된 빨강). 근거: 판정 0054 (가) · 동결 해제 #20261207-2132 · 판정 1258(정본 승계). 옛 지문 910dfbcd 의 이력: HYK-271 결선(docs/control-room-patches/HYK-271-wire-modal-check.md) 적용본 -- 옛 정본·사본은 이력 기준(reference)으로만 남는다.",
   "normalization": "함수 본문 문자열에 CRLF(\\r\\n) -> LF(\\n) 치환만 적용한 뒤 SHA-256을 뜬다. 그 외 정규화(들여쓰기 통일, 트리밍, 대소문자 통일 등) 없음 -- 정규화가 넓어질수록 '지문이 알아보지 못하는 안전한 새 형태'가 늘어나 다시 표기법 추격전이 재발하므로, 최소로 고정한다.",
   "changeProcedure": [
     "관제실 dispatch-worker.ps1의 Invoke-SeatProofGate 함수 본문을 정당하게 바꾸는 경우에만 이 파일을 갱신한다 (HYK-306 방식 준용):",
