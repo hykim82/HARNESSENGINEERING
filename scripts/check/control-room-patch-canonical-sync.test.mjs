@@ -26,6 +26,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import {
   REASON,
@@ -35,9 +36,11 @@ import {
   checkMentionRegistry,
   PINNED_FUNCTION_REGISTRY,
   MENTION_BASELINE,
+  EXEMPTIONS,
 } from "./control-room-patch-canonical-sync.mjs";
 import { applyControlRoomPatch } from "./control-room-patch-apply.mjs";
 import { extractAllFunctionBodies } from "./seat-proof-wrapper-shape.mjs";
+import { FIXED_FUNCTION_TEXT } from "./seat-proof-wrapper-fixtures.mjs";
 
 const repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
   encoding: "utf8",
@@ -371,6 +374,15 @@ test("REAL repo: MENTION_BASELINE's \"copy\" entries exactly match PINNED_FUNCTI
 // CANONICAL_NOT_SYNCED, naming exactly that one copy. No file on disk is
 // ever written in this group -- only in-memory entry overrides -- so
 // there is no restoration step and no git-status risk from these tests.
+//
+// HYK-507-canonical-fp-2 (판정 1258 3-2 · 정본 승계): the pinned fingerprint
+// moved to 64e900c5 (HOLD :604 / :640 applied) and the HYK-271 doc is now an
+// EXEMPTION (applied result 910dfbcd = the pre-HOLD body). This group keeps
+// its MEANING by running in the "old world" -- the old 910dfbcd canonical is
+// pinned by hand in an injected canonical.json text (readFile override) and
+// the sweep runs with `exemptions: []` -- so the same four copies are still
+// each shown load-bearing against the same doc. The new world is covered by
+// Group 5 below.
 // ---------------------------------------------------------------------
 
 const REAL_DOC_TEXT = readFileSync(
@@ -379,12 +391,80 @@ const REAL_DOC_TEXT = readFileSync(
 );
 const STALE_SHA256_BEFORE_1R =
   "71d1f630029037d6aad5b991b07a520a1ac18b55bf8cb9f104ae0dc15de065ae";
+// Hand-typed pins (never computed by the code under test).
+const OLD_CANONICAL_SHA256 =
+  "910dfbcd0527f74b29b508981bfcd982afbc67153da86abb02043b036f007156";
+const NEW_CANONICAL_SHA256 =
+  "64e900c56547bc5540177e030edc20b689d25583913e1e678687507b7c46f76e";
+const CANONICAL_REL = "scripts/check/seat-proof-wrapper-canonical.json";
+const HYK271_DOC_REL = "docs/control-room-patches/HYK-271-wire-modal-check.md";
+const HOLD_DOC_REL =
+  "docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md";
+const NEW_FIXTURE_REL =
+  "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt";
+const OLD_HYK271_FIXTURE_REL =
+  "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt";
+const OLD_HYK327_FIXTURE_REL =
+  "scripts/check/fixtures/dispatch-worker-snapshot-2026-08-20-hyk327-applied-hyk271-synced.ps1.txt";
 
-function realEntryWithOneCopyStale(staleCopyId) {
+// The old canonical, pinned as the temp-json text the old world reads.
+const OLD_CANONICAL_JSON_TEXT = JSON.stringify({
+  functionName: FN,
+  sha256: OLD_CANONICAL_SHA256,
+});
+
+function fingerprintOfText(text) {
+  const bodies = extractAllFunctionBodies((text ?? "").replace(/\r\n/g, "\n"));
+  if (bodies.length === 0) return null;
+  return createHash("sha256")
+    .update(bodies[bodies.length - 1], "utf8")
+    .digest("hex");
+}
+
+// readFile that serves the OLD canonical.json text for the canonical path and
+// the real bytes for everything else (source fixtures, repo fixtures).
+function readFileWithOldCanonical(p) {
+  if (p === join(repoRoot, CANONICAL_REL)) return OLD_CANONICAL_JSON_TEXT;
+  return readFileSync(p, "utf8");
+}
+
+function fixtureTextCopy(relPath) {
+  return {
+    id: relPath,
+    relPath,
+    getHash: (ctx) => {
+      try {
+        return fingerprintOfText(ctx.readFile(join(ctx.repoRoot, relPath)));
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+// The four copies the registry held before this round (ids unchanged), all
+// reading the 910dfbcd world: canonical.json (via the injected old json),
+// FIXED_FUNCTION_TEXT (unchanged bytes), and the two 910dfbcd fixtures
+// (unchanged bytes).
+const REAL_CANONICAL_COPY = PINNED_FUNCTION_REGISTRY[0].copies.find(
+  (c) => c.id === "scripts/check/seat-proof-wrapper-canonical.json:sha256",
+);
+const OLD_WORLD_COPIES = [
+  REAL_CANONICAL_COPY,
+  {
+    id: "scripts/check/seat-proof-wrapper-fixtures.mjs:FIXED_FUNCTION_TEXT",
+    relPath: "scripts/check/seat-proof-wrapper-fixtures.mjs",
+    getHash: () => fingerprintOfText(FIXED_FUNCTION_TEXT),
+  },
+  fixtureTextCopy(OLD_HYK271_FIXTURE_REL),
+  fixtureTextCopy(OLD_HYK327_FIXTURE_REL),
+];
+
+function oldWorldEntryWithOneCopyStale(staleCopyId) {
   const real = PINNED_FUNCTION_REGISTRY[0];
   return {
     ...real,
-    copies: real.copies.map((c) =>
+    copies: OLD_WORLD_COPIES.map((c) =>
       c.id === staleCopyId
         ? { ...c, getHash: () => STALE_SHA256_BEFORE_1R }
         : c,
@@ -392,15 +472,18 @@ function realEntryWithOneCopyStale(staleCopyId) {
   };
 }
 
-for (const copy of PINNED_FUNCTION_REGISTRY[0].copies) {
+function judgeHyk271InOldWorld(entry) {
+  return judgeDocAgainstPinnedFunction(REAL_DOC_TEXT, HYK271_DOC_REL, entry, {
+    repoRoot,
+    readFile: readFileWithOldCanonical,
+    exemptions: [],
+  });
+}
+
+for (const copy of OLD_WORLD_COPIES) {
   test(`MUTATION (되돌림 변이, 사본별): reverting ONLY "${copy.id}" to the pre-1R stale value makes HYK-271-wire-modal-check.md RED, naming that copy`, async () => {
-    const entry = realEntryWithOneCopyStale(copy.id);
-    const result = await judgeDocAgainstPinnedFunction(
-      REAL_DOC_TEXT,
-      "docs/control-room-patches/HYK-271-wire-modal-check.md",
-      entry,
-      { repoRoot },
-    );
+    const entry = oldWorldEntryWithOneCopyStale(copy.id);
+    const result = await judgeHyk271InOldWorld(entry);
     assert.equal(
       result.reasonCode,
       REASON.CANONICAL_NOT_SYNCED,
@@ -414,13 +497,9 @@ for (const copy of PINNED_FUNCTION_REGISTRY[0].copies) {
   });
 }
 
-test("MUTATION sanity: with NO copy reverted (real entry, real files), the same real doc is OK_SYNCED -- proves the per-copy mutations above are each a real flip, not a permanently-red fixture", async () => {
-  const result = await judgeDocAgainstPinnedFunction(
-    REAL_DOC_TEXT,
-    "docs/control-room-patches/HYK-271-wire-modal-check.md",
-    PINNED_FUNCTION_REGISTRY[0],
-    { repoRoot },
-  );
+test("MUTATION sanity: with NO copy reverted (old world: old canonical pinned in an injected json, exemptions: [], real files), the same real doc is OK_SYNCED -- proves the per-copy mutations above are each a real flip, not a permanently-red fixture", async () => {
+  const entry = { ...PINNED_FUNCTION_REGISTRY[0], copies: OLD_WORLD_COPIES };
+  const result = await judgeHyk271InOldWorld(entry);
   assert.equal(result.reasonCode, REASON.OK_SYNCED);
 });
 
@@ -456,4 +535,128 @@ test('MUTATION: checkMentionRegistry flags a baseline "copy" entry that no longe
   });
   assert.equal(result.ok, false);
   assert.equal(result.findings[0].reasonCode, REASON.UNREGISTERED_MENTION);
+});
+
+// ---------------------------------------------------------------------
+// Group 5 (HYK-507-canonical-fp-2 · 판정 1258 3-1 · 3-3): the NEW world --
+// pinned fingerprint 64e900c5 (HOLD :604 / :640 applied), registry copies =
+// canonical.json + the HOLD-applied fixture, ONE exemption (the HYK-271 doc).
+//
+// 보상 칸 (3-3): with the HYK-271 doc exempt, NO patch doc compares the
+// registered copies against canonical.json any more (the HOLD doc names the
+// function only as `Invoke-Seat…Gate`, so it is OK_NOT_APPLICABLE). The
+// mutation V1 -- ONE registered copy back at the old value -- therefore does
+// not turn the doc sweep red by itself; the cell below is the one that does:
+// it pins EVERY registered copy to the hand-typed new hex.
+// ---------------------------------------------------------------------
+
+function realCtx() {
+  return {
+    repoRoot,
+    readFile: (p) => readFileSync(p, "utf8"),
+    importModule: (p) => import(pathToFileURL(p).href),
+  };
+}
+
+// Registered copies whose current hash is not the hand-typed new pin.
+async function copiesNotAtNewPin(entry, ctx) {
+  const bad = [];
+  for (const c of entry.copies) {
+    const hash = await c.getHash(ctx);
+    if (hash !== NEW_CANONICAL_SHA256) bad.push({ id: c.id, hash });
+  }
+  return bad;
+}
+
+test("EXEMPTIONS(판정 1258 3-1): 정확히 1줄 · HYK-271 문서 · 새 키 0 · 사유가 후계 문서(HYK-507 HOLD)와 판정 1258 을 이름으로 적는다", () => {
+  assert.equal(EXEMPTIONS.length, 1);
+  const [e] = EXEMPTIONS;
+  assert.equal(e.doc, HYK271_DOC_REL);
+  assert.equal(e.functionName, FN);
+  assert.deepEqual(Object.keys(e).sort(), ["doc", "functionName", "reason"]);
+  assert.match(e.reason, /910dfbcd/);
+  assert.ok(e.reason.includes(HOLD_DOC_REL));
+  assert.match(e.reason, /1258/);
+});
+
+test("신정본: 면제를 빼면 HYK-271 문서는 등록 사본 전부(2/2)에서 CANONICAL_NOT_SYNCED(적용 결과 910dfbcd ≠ 64e900c5) · 면제를 두면 OK_EXEMPT 이고 사유가 후계 문서를 가리킨다", async () => {
+  const bare = await judgeDocAgainstPinnedFunction(
+    REAL_DOC_TEXT,
+    HYK271_DOC_REL,
+    PINNED_FUNCTION_REGISTRY[0],
+    { repoRoot, exemptions: [] },
+  );
+  assert.equal(bare.reasonCode, REASON.CANONICAL_NOT_SYNCED);
+  assert.match(bare.detail, /2\/2/);
+  assert.ok(bare.detail.includes(`after=${OLD_CANONICAL_SHA256}`));
+  assert.ok(bare.detail.includes(NEW_CANONICAL_SHA256));
+
+  const exempt = await judgeDocAgainstPinnedFunction(
+    REAL_DOC_TEXT,
+    HYK271_DOC_REL,
+    PINNED_FUNCTION_REGISTRY[0],
+    { repoRoot },
+  );
+  assert.equal(exempt.reasonCode, REASON.OK_EXEMPT);
+  assert.ok(exempt.detail.includes(HOLD_DOC_REL));
+});
+
+test("보상 칸(판정 1258 3-3 · V1): 등록 사본은 정확히 2개(canonical.json · HOLD 적용 고정 사본)이고 전부의 지문 = canonical.json sha256 = 손으로 적은 64e900c5", async () => {
+  const entry = PINNED_FUNCTION_REGISTRY[0];
+  assert.deepEqual(
+    entry.copies.map((c) => c.id),
+    ["scripts/check/seat-proof-wrapper-canonical.json:sha256", NEW_FIXTURE_REL],
+  );
+  assert.equal(
+    JSON.parse(readFileSync(join(repoRoot, CANONICAL_REL), "utf8")).sha256,
+    NEW_CANONICAL_SHA256,
+  );
+  assert.deepEqual(await copiesNotAtNewPin(entry, realCtx()), []);
+});
+
+for (const copy of PINNED_FUNCTION_REGISTRY[0].copies) {
+  test(`보상 칸 변이(사본별, 메모리): "${copy.id}" 만 옛 값(910dfbcd)으로 되돌리면 보상 칸의 대조가 그 사본 하나를 이름으로 가리킨다 -- 대조가 공회전이 아님`, async () => {
+    const real = PINNED_FUNCTION_REGISTRY[0];
+    const entry = {
+      ...real,
+      copies: real.copies.map((c) =>
+        c.id === copy.id ? { ...c, getHash: () => OLD_CANONICAL_SHA256 } : c,
+      ),
+    };
+    const bad = await copiesNotAtNewPin(entry, realCtx());
+    assert.deepEqual(
+      bad.map((b) => b.id),
+      [copy.id],
+    );
+  });
+}
+
+test("MENTION_BASELINE(정본 승계): HOLD 적용 고정 사본 = copy · 910dfbcd 시절 3개(fixtures.mjs · 09-01 · 08-20) = reference + 사유가 옛 지문과 후계 HOLD 문서를 이름으로", () => {
+  const byPath = new Map(MENTION_BASELINE.map((e) => [e.relPath, e]));
+  assert.equal(byPath.get(NEW_FIXTURE_REL).role, "copy");
+  for (const rel of [
+    "scripts/check/seat-proof-wrapper-fixtures.mjs",
+    OLD_HYK271_FIXTURE_REL,
+    OLD_HYK327_FIXTURE_REL,
+  ]) {
+    const e = byPath.get(rel);
+    assert.equal(e.role, "reference", rel);
+    assert.match(e.reason, /910dfbcd/, rel);
+    assert.ok(e.reason.includes(HOLD_DOC_REL), rel);
+  }
+});
+
+test("REAL repo 승계 후: 스윕이 HYK-271 문서는 OK_EXEMPT(면제 정확히 1건) · HOLD 문서는 OK_NOT_APPLICABLE(리터럴 이름 0 -- 이 칸이 빨강이면 HOLD 문서가 리터럴을 쓰기 시작해 사본 대조 축이 생긴 것)로 판정한다", async () => {
+  const result = await checkControlRoomPatchCanonicalSync({ repoRoot });
+  assert.equal(result.ok, true);
+  const exempt = result.findings.filter(
+    (f) => f.reasonCode === REASON.OK_EXEMPT,
+  );
+  assert.deepEqual(
+    exempt.map((f) => f.doc),
+    [HYK271_DOC_REL],
+  );
+  const hold = result.findings.find((f) => f.doc === HOLD_DOC_REL);
+  assert.ok(hold);
+  assert.equal(hold.reasonCode, REASON.OK_NOT_APPLICABLE);
 });

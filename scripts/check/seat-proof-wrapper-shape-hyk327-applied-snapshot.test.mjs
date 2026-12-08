@@ -27,10 +27,19 @@
 // 사본을 읽도록 바꿨다 -- 이 파일 밖 5개 시험은 원본 공유 픽스처를 계속
 // 그대로 쓰므로 무영향이다.
 //
+// HYK-507-canonical-fp-2 (판정 1258 3-2 · 정본 승계): 저장소 정본이 HOLD 두
+// 단위(:604 · :640) 적용본 64e900c5 로 바뀌었다. 이 사본은 HYK-271 결선까지만
+// 적용된 910dfbcd 시절 본문이라(이력 · MENTION_BASELINE 에서 reference) 이
+// 시험의 뜻 -- «세 조각을 적용해도 함수 본문 지문은 그대로» -- 은 옛 정본을
+// 임시 json 으로 따로 못 박아 그 정본에 대해 확인한다(손으로 적은 910dfbcd).
+// 실제 정본(64e900c5)과는 일치하지 않음을 둘째 칸이 따로 못 박는다.
+//
 // ⛔관제실 실물 파일 무변경, 이 저장소 픽스처만 대상(§0 비타협2).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { judgeSeatProofWrapper } from "./seat-proof-wrapper-shape.mjs";
 
@@ -43,14 +52,47 @@ const FIXTURE_PATH = fileURLToPath(
 const CANONICAL_PATH = fileURLToPath(
   new URL("./seat-proof-wrapper-canonical.json", import.meta.url),
 );
+// 손으로 적은 값(프로덕션 함수로 만들지 않는다).
+const OLD_CANONICAL_SHA256 =
+  "910dfbcd0527f74b29b508981bfcd982afbc67153da86abb02043b036f007156";
+const NEW_CANONICAL_SHA256 =
+  "64e900c56547bc5540177e030edc20b689d25583913e1e678687507b7c46f76e";
+
+// 옛 정본을 임시 json 으로 따로 못 박는다(읽어 되돌려 쓴다 -- 실제 JSON 경로를 탄다).
+function readOldCanonicalFromTempJson() {
+  const dir = mkdtempSync(join(tmpdir(), "hyk327-old-canonical-"));
+  try {
+    const p = join(dir, "old-canonical-910dfbcd.json");
+    writeFileSync(
+      p,
+      JSON.stringify({
+        functionName: "Invoke-SeatProofGate",
+        sha256: OLD_CANONICAL_SHA256,
+      }),
+      "utf8",
+    );
+    return JSON.parse(readFileSync(p, "utf8"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 test("적용 후 합성 픽스처는 seat-proof-wrapper-shape 검사기에서 WRAPPER_CHANGED: NO다(함수 본문 무변경 확인)", async () => {
   const scriptText = readFileSync(FIXTURE_PATH, "utf8");
-  const canonical = JSON.parse(readFileSync(CANONICAL_PATH, "utf8"));
+  const canonical = readOldCanonicalFromTempJson();
   const result = await judgeSeatProofWrapper(scriptText, canonical);
   assert.equal(
     result.verdict,
     "OK",
     `적용 후 합성본에서 래퍼 함수 지문이 달라졌다(WRAPPER_CHANGED: YES, reasonCode=${result.reasonCode}) -- coder-task.md §2 제안 문면이 Invoke-SeatProofGate 함수 본문을 건드리지 않는다는 전제가 깨졌을 수 있다: ${JSON.stringify(result)}`,
   );
+});
+
+test("정본 승계(HYK-507-canonical-fp-2): 같은 사본은 실제 정본(손으로 적은 64e900c5)과는 CANONICAL_MISMATCH -- 910dfbcd 시절 이력 사본이라는 뜻", async () => {
+  const scriptText = readFileSync(FIXTURE_PATH, "utf8");
+  const real = JSON.parse(readFileSync(CANONICAL_PATH, "utf8"));
+  assert.equal(real.sha256, NEW_CANONICAL_SHA256);
+  const result = await judgeSeatProofWrapper(scriptText, real);
+  assert.equal(result.verdict, "BROKEN");
+  assert.equal(result.reasonCode, "CANONICAL_MISMATCH");
 });

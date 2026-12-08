@@ -923,6 +923,20 @@
       "claude_only": false,
       "self_registration_note": "HYK-458-reject-scan-1 self-registration (OBSERVER convention, same as ci-fail-annotate and skip-review-usage). HYK-458 slice 1 (owner ruling 1925 answer 2): Orca rejects a report sent with a missing/revoked dispatch capability, replaces the message body with a rejection string and adds `_orcaLifecycleRejection{code,reason}` to the payload, while our consumption path never reads the queue. This module only makes that event visible. Honesty: it is wired to NOTHING (no production module imports it; the live peek wiring is out of scope), so it sees only a queue copy somebody saved; the queue cap (100) hides older rejections; the rejection mark is one vendor field (a rename makes it silently 0 rows); `file_done` is only a column-0 `>>> DONE:` count in the one result file the caller passes (no label match, no quote masking, no done_stamped_by check); `envelope` is always `not-scanned`; only the `dispatch_capability_invalid` code with the missing/revoked reasons was ever seen in real data and no real queue/ledger/Orca was read by the tests; Linux CI / Node 20 not run. Gap number 111 (fixed at the pre-publish master merge). See docs/enforcement-known-gaps.md gap#111.",
       "invocation_note": "Run by hand (ORCH or a human) against a saved `check --peek --json` copy; not hook-installed, not called by the watch cycle, the consumer or the dispatcher."
+    },
+    {
+      "id": "seat-proof-fingerprint-succession",
+      "substrate": "manual",
+      "script": "scripts/check/control-room-patch-canonical-sync.mjs",
+      "test": "scripts/check/control-room-patch-canonical-sync.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a KNOWN-GAP record of the HYK-507-canonical-fp-2 fingerprint succession, not a new gate. The repo's pinned seat-proof wrapper fingerprint (scripts/check/seat-proof-wrapper-canonical.json) moved from 910dfbcd (HYK-271 wire applied) to 64e900c5 (the HYK-507 HOLD :604 / :640 applied body). Until the control-room HOLD is applied (after merge + main-clone ff, by the ORCH), the LIVE dispatch-worker.ps1 still hashes to 910dfbcd, so the one live-file test cell in seat-proof-wrapper-shape.test.mjs is red on a machine that has the control-room path.",
+      "expected_good": "n/a -- after the live HOLD application the live fingerprint equals the pinned one: the shape checker prints `WRAPPER_CHANGED: NO` for the live file and that live-file cell is green. The control-room-patch-canonical-sync CLI is green in between: the registered copies are canonical.json + the HOLD-applied fixture, both 64e900c5, and the HYK-271 patch doc is its ONE exemption (its applied result 910dfbcd is the pre-HOLD body; successor doc = the HYK-507 HOLD doc).",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-507-canonical-fp-2 self-registration (KNOWN-GAP record, owner ruling 1258). Honesty -- three windows stay open until the live HOLD application: (1) between this PR's merge + the main-clone ff and the live HOLD application, every delivery is refused (the shape checker run by the live script compares the live body, still 910dfbcd, with the new pin 64e900c5: a loud failure, not a silent pass); (2) the live-file test cell is red on a machine with the control-room path (CI has no such path and skips it with a reason); (3) with the HYK-271 doc exempt, no patch doc compares the registered copies against canonical.json any more, so that comparison lives in one test cell that pins every registered copy to the hand-typed new hex (control-room-patch-canonical-sync.test.mjs, the V1 compensating cell). The exemption is ONE line; a second one is never added without a new ruling. FIXED_FUNCTION_TEXT and two older fixtures stay at the 910dfbcd body as history (role reference). See docs/enforcement-known-gaps.md gap#113."
     }
   ]
 }

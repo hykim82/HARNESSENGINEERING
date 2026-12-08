@@ -124,30 +124,16 @@ export const PINNED_FUNCTION_REGISTRY = Object.freeze([
           }
         },
       }),
+      // HYK-507-canonical-fp-2 (판정 1258 · 정본 승계): the pinned fingerprint
+      // moved from 910dfbcd (HYK-271 wire applied) to 64e900c5 (the HYK-507
+      // HOLD :604 / :640 applied body). The registered copies are re-pointed
+      // at the new HOLD-applied fixture. The three 910dfbcd-era copies
+      // (FIXED_FUNCTION_TEXT + the two 2026-09-01 / 2026-08-20 fixtures) left
+      // this list and are `role: "reference"` history in MENTION_BASELINE.
       Object.freeze({
-        id: "scripts/check/seat-proof-wrapper-fixtures.mjs:FIXED_FUNCTION_TEXT",
-        relPath: "scripts/check/seat-proof-wrapper-fixtures.mjs",
-        getHash: async (ctx) => {
-          try {
-            const mod = await ctx.importModule(
-              join(
-                ctx.repoRoot,
-                "scripts/check/seat-proof-wrapper-fixtures.mjs",
-              ),
-            );
-            return fingerprintOf(
-              extractAllFunctionBodies,
-              mod.FIXED_FUNCTION_TEXT,
-            );
-          } catch {
-            return null;
-          }
-        },
-      }),
-      Object.freeze({
-        id: "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt",
+        id: "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
         relPath:
-          "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt",
+          "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
         getHash: (ctx) => {
           try {
             return fingerprintOf(
@@ -155,27 +141,7 @@ export const PINNED_FUNCTION_REGISTRY = Object.freeze([
               ctx.readFile(
                 join(
                   ctx.repoRoot,
-                  "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt",
-                ),
-              ),
-            );
-          } catch {
-            return null;
-          }
-        },
-      }),
-      Object.freeze({
-        id: "scripts/check/fixtures/dispatch-worker-snapshot-2026-08-20-hyk327-applied-hyk271-synced.ps1.txt",
-        relPath:
-          "scripts/check/fixtures/dispatch-worker-snapshot-2026-08-20-hyk327-applied-hyk271-synced.ps1.txt",
-        getHash: (ctx) => {
-          try {
-            return fingerprintOf(
-              extractAllFunctionBodies,
-              ctx.readFile(
-                join(
-                  ctx.repoRoot,
-                  "scripts/check/fixtures/dispatch-worker-snapshot-2026-08-20-hyk327-applied-hyk271-synced.ps1.txt",
+                  "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
                 ),
               ),
             );
@@ -198,16 +164,33 @@ export const PINNED_FUNCTION_REGISTRY = Object.freeze([
 export const MENTION_BASELINE = Object.freeze([
   // -- registered copies (see PINNED_FUNCTION_REGISTRY[0].copies) --
   { relPath: "scripts/check/seat-proof-wrapper-canonical.json", role: "copy" },
-  { relPath: "scripts/check/seat-proof-wrapper-fixtures.mjs", role: "copy" },
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
+    role: "copy",
+  },
+  // -- HYK-507-canonical-fp-2 (판정 1258 정본 승계): the three copies below
+  // held the 910dfbcd (HYK-271 wire applied) body and are no longer
+  // registered copies; they stay as frozen history, bytes untouched --
+  {
+    relPath: "scripts/check/seat-proof-wrapper-fixtures.mjs",
+    role: "reference",
+    reason:
+      "이력 · 910dfbcd 시절 본문 · FIXED_FUNCTION_TEXT 는 좌석 증명 래퍼 시험들이 «옛 정본을 임시로 따로 못 박아» 쓰는 기준 문면이고 행동 시험(실제 pwsh)이 그대로 실행한다(HOLD 적용 본문은 함수 밖에 정의된 도우미 호출을 쓰므로 이 단독 실행 시험에는 못 쓴다) · 후계 = docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md",
+  },
   {
     relPath:
       "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt",
-    role: "copy",
+    role: "reference",
+    reason:
+      "이력 · 910dfbcd 시절 본문 · 후계 = docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md",
   },
   {
     relPath:
       "scripts/check/fixtures/dispatch-worker-snapshot-2026-08-20-hyk327-applied-hyk271-synced.ps1.txt",
-    role: "copy",
+    role: "reference",
+    reason:
+      "이력 · 910dfbcd 시절 본문 · 후계 = docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md",
   },
   // -- checker/test/behavior-harness code: mentions the function name in
   // source/comments/registry entries, never embeds a standalone body copy
@@ -483,8 +466,21 @@ function validateMentionBaseline(baseline) {
 }
 
 // Explicit per-doc exemptions from the doc-vs-copies fail-closed default.
-// Each entry MUST carry a non-empty `reason`. Empty today.
-export const EXEMPTIONS = Object.freeze([]);
+// Each entry MUST carry a non-empty `reason`.
+//
+// HYK-507-canonical-fp-2 (판정 1258 3-1 · 정본 승계): exactly ONE line. The
+// HYK-271 wire patch doc's applied result (910dfbcd) is the pre-HOLD body;
+// the pinned fingerprint is now the HYK-507 HOLD-applied body (64e900c5), so
+// the doc-vs-copies comparison can no longer hold for that one doc. A second
+// exemption is never added here -- if one becomes necessary, stop and report.
+export const EXEMPTIONS = Object.freeze([
+  Object.freeze({
+    doc: "docs/control-room-patches/HYK-271-wire-modal-check.md",
+    functionName: "Invoke-SeatProofGate",
+    reason:
+      "적용 결과 910dfbcd 는 HYK-507 HOLD 적용 전 본문 · 후계 문서 = docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md · 판정 1258 (정본 승계: 정본은 HOLD 두 단위 :604 · :640 적용본 64e900c5)",
+  }),
+]);
 
 function validateExemptions(exemptions) {
   for (const e of exemptions) {
