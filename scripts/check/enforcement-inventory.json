@@ -937,6 +937,20 @@
       "owner": "ORCH",
       "claude_only": false,
       "self_registration_note": "HYK-507-canonical-fp-2 self-registration (KNOWN-GAP record, owner ruling 1258). Honesty -- three windows stay open until the live HOLD application: (1) between this PR's merge + the main-clone ff and the live HOLD application, every delivery is refused (the shape checker run by the live script compares the live body, still 910dfbcd, with the new pin 64e900c5: a loud failure, not a silent pass); (2) the live-file test cell is red on a machine with the control-room path (CI has no such path and skips it with a reason); (3) with the HYK-271 doc exempt, no patch doc compares the registered copies against canonical.json any more, so that comparison lives in one test cell that pins every registered copy to the hand-typed new hex (control-room-patch-canonical-sync.test.mjs, the V1 compensating cell). The exemption is ONE line; a second one is never added without a new ruling. FIXED_FUNCTION_TEXT and two older fixtures stay at the 910dfbcd body as history (role reference). See docs/enforcement-known-gaps.md gap#113."
+    },
+    {
+      "id": "seat-role-bind-enforce",
+      "substrate": "manual",
+      "script": "scripts/relay/seat-role-bind-cli.mjs",
+      "test": "scripts/relay/hyk402-s3-seat-bind-enforce.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a RECORD-by-default control (an OBSERVER until the owner's explicit yes turns the block marker on), not an anchor and not a hook. In `--record-only` mode the bind CLI judges the seat the dispatcher is about to deliver to (MATCH / MISMATCH / UNDECIDABLE / ERROR) and ALWAYS exits 0; only when the control-room marker file `seat-role-bind-enforce.json` (in the same folder as `--registry-path`) is a JSON object whose `enabled` is exactly boolean true AND the verdict is MISMATCH does it add ONE extra field `enforce_block` (value = the mismatch reason) to the stdout JSON. A patch document (HYK-402-seat-role-bind-s3-enforce-marker.md) makes the dispatcher read that field and stop the delivery before the assignment record is made. UNDECIDABLE and ERROR are never blocked, even with the marker on.",
+      "expected_good": "n/a -- run against synthetic input only (mkdtemp terminal list + registry, zero network, no orca): marker absent / empty / broken JSON / array / string / `\"true\"` / 1 / false / `{\"enabled\":false}` -> the stdout bytes and the exit code are the same as without a marker; marker exactly `{\"enabled\":true}` + MISMATCH -> exit 0 and the field `enforce_block`; the same marker with MATCH / UNDECIDABLE / ERROR -> no field. The patch document applied to the 12-07 fixed copy gives the new fixed copy byte for byte, keeps the seat-proof wrapper fingerprint (64e900c5), and in a child pwsh the block stops with exit 13 only when the field is present. Five mutations (V1-V5) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-402-seat-bind-s3-2 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patch goes live only after merge + the ORCH applies it, and the marker file is never created by this round. UNDECIDABLE and ERROR (registry empty, pane registered after delivery, hand-launched unregistered seat, CLI missing, 20 s timeout) are recorded, not blocked; the live block discards the CLI exit code (Start-Job) so the signal is one stdout JSON field; the marker is writable by the ORCH; a worker that calls `orca orchestration dispatch` directly bypasses the dispatcher; the correction-key skip rule stays an aggregate-only rule; the exit number 13 is a candidate not checked against the control-room exit-code ledger; the known-gaps entry is left to the ORCH after PR 403 merges."
     }
   ]
 }

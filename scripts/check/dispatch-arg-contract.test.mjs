@@ -88,6 +88,9 @@ $confirmArgs = @(
   "--dispatched-at-ms"; $ms,
   "--notify-dir"; $nd
 )
+
+$seatBindCliPath = Join-Path $Worktree "scripts/relay/seat-role-bind-cli.mjs"
+$seatBindArgs = @($seatBindCliPath, "--record-only", "--terminal-list", $tl, "--worktree", $Worktree, "--role", $Role, "--registry-path", $rp, "--handle", $h)
 `,
       "utf8",
     );

@@ -1,6 +1,6 @@
 // HYK-319-argcheck-1 (coder-task.md) -- 순수 판정 코어. 파일시스템을 열지
 // 않는다(입력은 전부 문자열 -- 배달기 스크립트 원문 하나). 하는 일은
-// dispatch-arg-contract-registry.mjs가 선언한 저장소 CLI 5개 각각에 대해
+// dispatch-arg-contract-registry.mjs가 선언한 저장소 CLI 6개 각각에 대해
 // ⑴ 배달기 원문에서 그 CLI를 부르는 «호출 지점»을 찾고 ⑵ 그 호출문에
 // 실제로 등장하는 인자 플래그 집합을 뽑아 ⑶ 선언된 필수 인자와 대조한다.
 //
@@ -128,7 +128,7 @@ function resolveScriptPathVar(assignments, scriptBasename) {
 // 변수 이름, "$" 제거). argsText = 그 뒤 나머지 인자 원문(플래그·위치
 // 인자 추출 대상).
 
-// 직접 호출 창: `& node $var ...(줄 끝까지)`. 실측 5개 호출 지점이 전부
+// 직접 호출 창: `& node $var ...(줄 끝까지)`. 실측 6개 호출 지점이 전부
 // 한 줄 안에 있으므로(§2-1 표 인용 행) 줄 끝을 창의 끝으로 삼는다 -- 여러
 // 줄에 걸친 직접 호출은 이 코어의 인식 범위 밖(발견 시 CALL_SITE_NOT_FOUND
 // 로 fail-closed, "모르면 멈춘다"의 정확한 적용).

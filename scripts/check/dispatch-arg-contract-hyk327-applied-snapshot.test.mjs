@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { runContractCheck } from "./dispatch-arg-contract-core.mjs";
+import { runContractCheck, REASON } from "./dispatch-arg-contract-core.mjs";
 
 const FIXTURE_PATH = fileURLToPath(
   new URL(
@@ -44,12 +44,35 @@ test("적용 후 합성 픽스처 자체가 손상되지 않았다(바이트 동
   );
 });
 
-test("적용 후 합성 픽스처는 dispatch-arg-contract 검사기를 ALL_OK로 통과한다(HYK-315 수리 + HYK-319 결선 확인)", () => {
+// HYK-402-seat-bind-s3-2: 예전에는 «전체 ALL_OK» 한 줄이었다. 레지스트리가
+// 6개가 되면서(seat-role-bind-cli 추가) 이 08-20 합성본은 S2 이전이라 새 id 의
+// 호출이 없어 전체 ALL_OK 가 될 수 없다. 그래서 id 마다 기대 판정을 손으로
+// 적는다 -- 원래 5개 CLI 는 하나씩 PASS 로 그대로 단언하고(하나도 빠지지
+// 않는다), 새 id 만 «호출 없음 -> 점수 폴백 동점 -> CALL_SITE_AMBIGUOUS»로
+// 못박는다(2026-12-09 실측 · PASS 로 접지 않는다 = 판정 불가는 통과가 아니다).
+test("적용 후 합성 픽스처는 원래 5개 CLI 를 각각 PASS 로 통과한다(HYK-315 수리 + HYK-319 결선 확인) · 새 seat-role-bind-cli 는 호출이 없어 CALL_SITE_AMBIGUOUS 다", () => {
   const scriptText = readFileSync(FIXTURE_PATH, "utf8");
   const result = runContractCheck(scriptText);
+  const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));
+  assert.equal(result.findings.length, 6);
+  for (const id of [
+    "dispatch-gate-decision",
+    "admission-cli-admit",
+    "dispatch-receipt-cli",
+    "dispatch-worker-seat-proof-gate",
+    "dispatch-start-confirm-cli",
+  ]) {
+    assert.ok(byId[id], `finding '${id}' 이 없다`);
+    assert.equal(
+      byId[id].reasonCode,
+      REASON.PASS,
+      `적용 후 합성본에서 ${id} 가 PASS 가 아니다(열리지 않는 문 -- coder-task.md §0 비타협8 위반) -- finding=${JSON.stringify(byId[id])}`,
+    );
+  }
+  assert.ok(byId["seat-role-bind-cli"], "finding 'seat-role-bind-cli' 이 없다");
   assert.equal(
-    result.ok,
-    true,
-    `적용 후 합성본이 REJECT다(열리지 않는 문 -- coder-task.md §0 비타협8 위반) -- findings=${JSON.stringify(result.findings)}`,
+    byId["seat-role-bind-cli"].reasonCode,
+    REASON.CALL_SITE_AMBIGUOUS,
+    `08-20 합성본(S2 이전)에는 seat-role-bind-cli 호출이 없다 -- finding=${JSON.stringify(byId["seat-role-bind-cli"])}`,
   );
 });
