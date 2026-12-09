@@ -15,10 +15,12 @@
 //
 // 이 계약이 보장하지 않는 것(S11):
 // 1. 여기 fixture는 전부 이 시험이 `mkdtemp`로 만든 합성 표적 + 주입한
-//    fake execFn/fake store/fake size-collector다 -- "ⓖ 본체 실물 읽기
-//    대조" 시험 하나만 예외로, 실 하네스 본체 `.harness`와 실 관제실
-//    `dispatch-receipts.jsonl`을 **읽기 전용**으로 입력해 부른다(쓰기 0 --
-//    `collectDroppedTaskFileEvidence`는 fs 쓰기 호출이 구조적으로 없다).
+//    fake execFn/fake store/fake size-collector다 -- 예외 없음. "ⓖ 합성
+//    루트 대조" 시험도 실 하네스 본체 `.harness`·실 관제실
+//    `dispatch-receipts.jsonl`을 읽지 않고, 실물과 같은 모양(묵은 미배달
+//    task 둘 + 그 둘의 배달 줄이 없는 영수증)을 합성 루트에 직접 만들어
+//    입력한다(옛 실물 읽기 칸은 본체 `.harness`의 옛 task를 옮기면 로컬
+//    전건 러너가 빨강이 됐고 실물이 없는 CI에서는 skip이었다 -- HYK-510).
 // 2. judgeDispatchStart/judgeDispatchStartBySize/dispatch-start-size-adapter
 //    의 코어 판정 로직 자신은 한 글자도 시험하지 않는다(각자의 .test.mjs
 //    가 함) -- 이 파일은 오직 "결선"(두 증거를 어떻게 합치는가)만 본다.
@@ -40,7 +42,6 @@ import {
   writeFileSync,
   mkdirSync,
   readFileSync,
-  existsSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -329,40 +330,42 @@ test("ⓑ 비타협: 영수증 경로는 구해지는데 그 파일을 못 읽�
   });
 });
 
-// ★HYK-464-watch-collection-1 3R P1-2(검토 1R §2 ⓗ 실측): 이 칸은 아래
-// `mainRepoRoot`/`realReceiptPath`를 건너뛰기 가드 없이 바로 readFileSync
-// 한다 -- 이 두 경로는 이 워크트리가 올라앉은 특정 Windows 기계에만 있는
-// 실물(하네스 본체 워크트리·관제실)이라, 그 경로가 없는 환경(예: CI
-// `ubuntu-24.04`, enforce.yml의 `npm test`가 이 파일도 돈다)에서는
-// `readFileSync`가 ENOENT로 던져 이 칸이 거짓 빨강이 된다(검토자 실측:
-// 그 경로들을 제자리로 "없는 경로"로 흉내 내자 `not ok 5 … code: 'ENOENT'`).
-// 수리: 실경로가 "없을 때만" 건너뛴다(사유를 TAP 출력에 남기는 node:test
-// 의 `skip` 옵션 -- 조용한 초록이 아니라 눈에 보이는 SKIP, §2 "조용한
-// 제외 금지"와 같은 원칙). 실경로가 있는 이 기계(지금 이 라운드)에서는
-// `ggPathsPresent`가 true라 전혀 건너뛰지 않고 그대로 실행된다(회귀 0).
-const mainRepoRoot = "C:/Users/Administrator/Documents/HARNESSENGINEERING";
-const realReceiptPath = "D:/문서관리/하네스-관제실/dispatch-receipts.jsonl";
-const ggPathsPresent = existsSync(mainRepoRoot) && existsSync(realReceiptPath);
-const ggSkipReason = `실경로 부재(mainRepoRoot=${mainRepoRoot} realReceiptPath=${realReceiptPath}) -- 이 환경(예: Linux CI)에는 하네스 본체 워크트리·관제실이 없다`;
-
-test(
-  "ⓖ 본체 실물 읽기 대조(읽기 전용): 실 .harness의 두 묵은 task 파일이 실 dispatch-receipts.jsonl 대조로 '제외됨'으로 나온다",
-  { skip: ggPathsPresent ? false : ggSkipReason },
-  () => {
+// ★HYK-510-gg-synthetic-1: 이 칸은 예전에 하네스 본체 `.harness`의 옛 task
+// 둘(HYK-220-ledger-path-2 / -review-3)과 실 관제실 영수증을 직접 읽었다 --
+// 그래서 본체의 옛 task를 옮기면 로컬 전건 러너가 빨강이 되어 소비 게이트가
+// 모든 레인을 막았고(CI는 실경로가 없어 skip이라 못 잡았다), 실경로가 없는
+// 환경에서는 건너뛰었다. 이제 같은 모양(묵은 미배달 task 둘 + 그 두 라벨의
+// 배달 줄이 없는 영수증)을 이 시험이 `mkdtemp`로 직접 만든 합성 루트에
+// 세워 같은 함수에 입력한다 -- 실경로 상수·skip 가드가 없고, CI에서도 돈다.
+test("ⓖ 합성 루트 대조(읽기 전용): 합성 .harness의 두 묵은 task 파일이 합성 dispatch-receipts.jsonl 대조로 '제외됨'으로 나온다", () => {
+  withTempDir("hyk464-gg-synthetic-", (dir) => {
+    initPlainGitRepo(dir);
+    writeTaskFile(dir, {
+      role: "coder",
+      taskId: "HYK-220-ledger-path-2",
+      droppedAt: "2026-08-10 20:51",
+    });
+    writeTaskFile(dir, {
+      role: "review",
+      taskId: "HYK-220-ledger-path-review-3",
+      droppedAt: "2026-08-10 20:51",
+    });
+    // 영수증 파일은 "있다"(판정 가능) -- 그런데 위 두 라벨의 배달 줄은 없다
+    // (실물과 동형: 그 role+라벨 조합이 0건인 레거시 표본).
+    const receiptPath = writeReceiptsFile(dir, [
+      { role: "CODER", harness_task_label: "HYK-OTHER-1" },
+      { role: "REVIEW", harness_task_label: "HYK-OTHER-1-review-1" },
+    ]);
     const before = createHash("sha256")
-      .update(readFileSync(realReceiptPath))
+      .update(readFileSync(receiptPath))
       .digest("hex");
-    const evidence = collectDroppedTaskFileEvidence(mainRepoRoot, {
-      dispatchReceiptPath: realReceiptPath,
+    const evidence = collectDroppedTaskFileEvidence(dir, {
+      dispatchReceiptPath: receiptPath,
     });
     const after = createHash("sha256")
-      .update(readFileSync(realReceiptPath))
+      .update(readFileSync(receiptPath))
       .digest("hex");
-    assert.equal(
-      before,
-      after,
-      "읽기 전용 -- 실 관제실 영수증 파일이 바뀌면 안 된다",
-    );
+    assert.equal(before, after, "읽기 전용 -- 영수증 파일이 바뀌면 안 된다");
     assert.equal(evidence.failed, false);
     const excludedLabels = evidence.excludedUndeliveredTaskFiles.map(
       (e) => e.taskId,
@@ -380,8 +383,8 @@ test(
       "HYK-464-watch-collection-1 ⓖ quote: excludedUndeliveredTaskFiles =",
       JSON.stringify(evidence.excludedUndeliveredTaskFiles),
     );
-  },
-);
+  });
+});
 
 // ===========================================================================
 // 3R P1-3 -- excludedUndeliveredTaskFiles를 watch-run.mjs의 last-run.json·
