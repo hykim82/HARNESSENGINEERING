@@ -191,6 +191,44 @@ test("표지 없음 = 기준선: MISMATCH 는 종료 0 · JSON 에 차단 필드
   ]);
 });
 
+// ---- ⑴-b 표지 없음 출력 = 이 레인 이전 CLI(base 40aa3d2)와 «바이트까지» 같다 ----------
+// (판정 1722 §4 · seat-bind-s3-3). 위·아래의 상대 비교 칸(표지 꺼짐 값 ↔ 표지 없음)은
+// 둘 다 «지금» CLI 의 출력이라, 프로덕션 코드가 표지 없음 출력 자체를 바꿔도(필드를
+// 늘 더하는 등) 둘이 함께 변해 초록으로 남는다. 이 칸은 그 사각을 막는다: 아래 기대
+// stdout · 종료 코드는 이 레인 «이전» 커밋 40aa3d2 의 scripts/relay/seat-role-bind-cli.mjs ·
+// seat-role-bind-core.mjs 를 `git show` 로 워크트리 밖 합성 폴더에 꺼내 같은 합성 입력
+// (이 파일의 SCENES · --handle term_coder · --delivered-at-ms 고정)으로 돌려 잰 값을
+// 손으로 옮겨 적은 «리터럴»이다(측정 2026-12-09 · 같은 입력 2회 바이트 동일 확인 ·
+// stderr 빈 문자열). 시험은 실행 중에 옛 코드를 꺼내 돌리지 않는다 -- 리터럴만 본다.
+// 끝의 "\n" 은 CLI 가 console.log 로 찍는 줄바꿈 한 개다.
+const PRE_LANE_NO_MARKER_OUTPUT = Object.freeze({
+  MATCH: {
+    exitCode: 0,
+    stdout:
+      '{"seat_bind":{"verdict":"MATCH","reason":"ROLE_MATCH","candidates":"tabA:leafA=CODER/REGISTERED_AGENT","delivered_at_ms":1794987335000,"registry_records":1,"registry_corrupted_lines":0}}\n',
+  },
+  MISMATCH: {
+    exitCode: 0,
+    stdout:
+      '{"seat_bind":{"verdict":"MISMATCH","reason":"HANDLE_ROLE_MISMATCH","candidates":"tabA:leafA=REVIEW/REGISTERED_AGENT","delivered_at_ms":1794987335000,"registry_records":1,"registry_corrupted_lines":0,"select_reason":"HANDLE_ROLE_MISMATCH"}}\n',
+  },
+  UNDECIDABLE: {
+    exitCode: 0,
+    stdout:
+      '{"seat_bind":{"verdict":"UNDECIDABLE","reason":"PANE_NOT_IN_REGISTRY","candidates":"tabA:leafA=UNREGISTERED/UNREGISTERED_AGENT","delivered_at_ms":1794987335000,"registry_records":1,"registry_corrupted_lines":0,"select_reason":"UNREGISTERED_AGENT"}}\n',
+  },
+});
+
+for (const sceneName of ["MATCH", "MISMATCH", "UNDECIDABLE"]) {
+  test(`표지 없음 + ${sceneName}: stdout 바이트 · 종료 코드가 이 레인 이전 CLI(40aa3d2)에서 잰 손글씨 리터럴과 같다`, () => {
+    const now = runScene(sceneName);
+    const expected = PRE_LANE_NO_MARKER_OUTPUT[sceneName];
+    assert.equal(now.exitCode, expected.exitCode);
+    assert.equal(now.stderr, "");
+    assert.equal(now.stdout, expected.stdout);
+  });
+}
+
 for (const [name, text] of OFF_VALUES) {
   test(`표지 꺼짐 값 «${name}»: stdout 바이트 · 종료 코드가 표지 없음과 같다 (MISMATCH)`, () => {
     const base = runScene("MISMATCH");

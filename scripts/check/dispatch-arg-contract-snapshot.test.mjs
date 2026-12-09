@@ -85,6 +85,17 @@ test("스냅샷 픽스처 자체가 뜬 시점의 원본과 여전히 바이트 
 test("스냅샷 계약: 오늘의 실물 배달기 사본을 대조하면 dispatch-gate-decision이 MISSING_ARGS(--admission-ledger-path)이고 나머지 4개는 PASS · seat-role-bind-cli 는 CALL_SITE_AMBIGUOUS다", () => {
   const scriptText = readFileSync(SNAPSHOT_PATH, "utf8");
   const result = runContractCheck(scriptText);
+  // HYK-402-seat-bind-s3-3 (판정 1722 3-2): 아래 반복은 «각 finding 에 기대값이
+  // 있다» 방향만 본다(기대표에는 있는데 finding 에 없는 id 는 못 잡는다). 그래서
+  // 사본에서 나오는 판정 id 집합이 «정확히 여섯» 임을 손으로 적은 리터럴로 못박는다.
+  assert.deepEqual(result.findings.map((f) => f.id).sort(), [
+    "admission-cli-admit",
+    "dispatch-gate-decision",
+    "dispatch-receipt-cli",
+    "dispatch-start-confirm-cli",
+    "dispatch-worker-seat-proof-gate",
+    "seat-role-bind-cli",
+  ]);
   for (const finding of result.findings) {
     const expected = EXPECTED_SNAPSHOT_VERDICTS[finding.id];
     assert.ok(expected, `스냅샷 기대 판정에 '${finding.id}' 항목이 없다`);

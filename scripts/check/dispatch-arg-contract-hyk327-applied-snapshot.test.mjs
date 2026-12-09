@@ -55,6 +55,17 @@ test("적용 후 합성 픽스처는 원래 5개 CLI 를 각각 PASS 로 통과�
   const result = runContractCheck(scriptText);
   const byId = Object.fromEntries(result.findings.map((f) => [f.id, f]));
   assert.equal(result.findings.length, 6);
+  // HYK-402-seat-bind-s3-3 (판정 1722 3-2): 판정 id 집합이 «정확히 여섯» 임을
+  // 명시적으로 못박는다 -- 기대 배열은 손으로 적은 리터럴(레지스트리에서 만들지
+  // 않는다). 새 계약이 하나 더 생기거나 하나가 빠지면 이 칸이 빨강이다.
+  assert.deepEqual(result.findings.map((f) => f.id).sort(), [
+    "admission-cli-admit",
+    "dispatch-gate-decision",
+    "dispatch-receipt-cli",
+    "dispatch-start-confirm-cli",
+    "dispatch-worker-seat-proof-gate",
+    "seat-role-bind-cli",
+  ]);
   for (const id of [
     "dispatch-gate-decision",
     "admission-cli-admit",
