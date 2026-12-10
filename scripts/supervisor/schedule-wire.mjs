@@ -288,8 +288,10 @@ function parseLiveExec(xml) {
   return { ok: true, command, argumentsText };
 }
 
+// 판정은 따옴표를 벗긴 값(t.value) 기준이다 -- 따옴표로 감싼 `"--opt=1"` 도 실행
+// 시에는 옵션으로 받아들여지므로 원문(t.raw)으로 보면 조용히 빠진다(HYK-372 2R P1-1).
 function isFlagToken(t) {
-  return /^--?[A-Za-z]/.test(t.raw);
+  return /^--?[A-Za-z]/.test(t.value);
 }
 
 // 비교용 값 정규화 -- 이 도구는 Windows 전용이라 경로 구분자 · 대소문자를 접는다
@@ -300,22 +302,28 @@ function normalizeValue(v) {
 
 // 값을 가진 플래그(`--flag <값>`)는 값과 한 묶음, 나머지는 토큰 하나가 한 묶음.
 // key 는 «계획에 이미 있는가» 비교용(플래그는 이름만 -- 값이 다른 것은 계획이
-// 의도해 바꾸는 값이다).
+// 의도해 바꾸는 값이다). 이름 비교는 «정확 일치»다(watch-run.mjs 인자 루프와
+// 같다) -- `--watch-dir=D:/z` · `--Watch-Dir` 는 `--watch-dir` 가 아니다
+// (HYK-372 2R P2-1).
 function groupBundles(tokens) {
   const bundles = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (isFlagToken(t)) {
-      const key = `flag:${t.value.split("=")[0].toLowerCase()}`;
+      const key = `flag:${t.value}`;
       const next = tokens[i + 1];
       if (next && !isFlagToken(next)) {
-        bundles.push({ key, raws: [t.raw, next.raw] });
+        bundles.push({ key, raws: [t.raw, next.raw], vals: [next.value] });
         i++;
       } else {
-        bundles.push({ key, raws: [t.raw] });
+        bundles.push({ key, raws: [t.raw], vals: [] });
       }
     } else {
-      bundles.push({ key: `pos:${normalizeValue(t.value)}`, raws: [t.raw] });
+      bundles.push({
+        key: `pos:${normalizeValue(t.value)}`,
+        raws: [t.raw],
+        vals: [],
+      });
     }
   }
   return bundles;
@@ -332,6 +340,13 @@ function splitAtRunner(tokens, runnerBase) {
 
 function normalizeTaskName(name) {
   return name.replace(/^\\+/, "").toLowerCase();
+}
+
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) < 0x20) return true;
+  }
+  return false;
 }
 
 // 라이브 정의 읽기. «라이브 없음»과 «조회 실패»는 오류 문구(로캘마다 다르다)로
@@ -358,11 +373,20 @@ function readLiveXml(exec, taskName) {
         detail: `/Query /XML 실패(${queryDetail}) · 작업 목록 조회도 실패(${firstLine(listErr && listErr.message)})`,
       };
     }
+    // 제어 문자(NUL 등)가 든 행은 해석된 행으로 세지 않는다(인코딩이 어긋난 출력).
     const names = listing
       .split(/\r?\n/)
       .map((l) => /^"([^"]*)"/.exec(l.trim()))
-      .filter(Boolean)
+      .filter((m) => m && !hasControlChar(m[1]))
       .map((m) => normalizeTaskName(m[1]));
+    if (names.length === 0) {
+      // 목록을 «읽었는데 한 행도 해석하지 못함» = 목록을 못 읽은 것이다 -- 없음으로
+      // 접지 않는다(HYK-372 2R P2-3).
+      return {
+        kind: "unreadable",
+        detail: `/Query /XML 실패(${queryDetail}) · 작업 목록에서 해석된 행이 0개다(빈 출력이거나 모양이 달라 목록을 읽지 못했다)`,
+      };
+    }
     if (names.includes(normalizeTaskName(taskName))) {
       return {
         kind: "unreadable",
@@ -381,12 +405,35 @@ function liveReadFailed(detail) {
   };
 }
 
+// 실행기 «앞» 토큰(node 옵션 · 로더 등 -- 따옴표로 감싼 것과 위치 토큰 포함)은
+// 뒤에 덧붙이는 방식으로 보존할 수 없다(실행 의미가 바뀐다). 계획 앞부분에
+// 없는(개수까지 센) 라이브 앞부분 토큰을 돌려준다 -- 있으면 조용히 버리지 않고
+// 거부한다(HYK-372 2R P1-1). liveHead[0] 은 Command(런처)라 Arguments 토큰이
+// 아니므로 건너뛴다.
+function findStrayHeadTokens(planHead, liveHead) {
+  const planHeadLeft = new Map();
+  for (const t of planHead) {
+    const k = normalizeValue(t.value);
+    planHeadLeft.set(k, (planHeadLeft.get(k) ?? 0) + 1);
+  }
+  const stray = [];
+  for (const t of liveHead.slice(1)) {
+    const k = normalizeValue(t.value);
+    const left = planHeadLeft.get(k) ?? 0;
+    if (left > 0) planHeadLeft.set(k, left - 1);
+    else stray.push(t);
+  }
+  return stray;
+}
+
 // plan = buildSchedulePlan 의 plan. -> {ok:true, missing:[{key, raws}]} 또는
 // {ok:false, output, exitCode}. missing = 라이브 실행기 인자 중 계획에 없는 묶음
 // (라이브 원문 순서).
 function compareLiveTask(plan, exec) {
   const live = readLiveXml(exec, plan.taskName);
-  if (live.kind === "absent") return { ok: true, missing: [] };
+  if (live.kind === "absent") {
+    return { ok: true, missing: [], planOwnedNotes: [] };
+  }
   if (live.kind === "unreadable") return liveReadFailed(live.detail);
   const parsed = parseLiveExec(live.xml);
   if (!parsed.ok) return liveReadFailed(parsed.detail);
@@ -406,23 +453,43 @@ function compareLiveTask(plan, exec) {
       `라이브 정의에서 실행기(${runnerBase})를 찾지 못했다 -- 이 도구가 아는 모양이 아니라 비교할 수 없다`,
     );
   }
-  // 실행기 «앞» 옵션(예: node 옵션)은 뒤에 덧붙이는 방식으로 보존할 수 없다.
-  const planHeadFlags = new Set(
-    planSplit.head.filter(isFlagToken).map((t) => t.value.toLowerCase()),
-  );
-  const strayHead = liveSplit.head
-    .filter(isFlagToken)
-    .filter((t) => !planHeadFlags.has(t.value.toLowerCase()));
+  const strayHead = findStrayHeadTokens(planSplit.head, liveSplit.head);
   if (strayHead.length > 0) {
     return liveReadFailed(
-      `라이브 실행기 앞부분에 계획에 없는 옵션이 있어 덧붙이는 방식으로 보존할 수 없다: ${strayHead.map((t) => t.raw).join(" ")}`,
+      `라이브 실행기 앞부분에 계획에 없는 토큰이 있어 덧붙이는 방식으로 보존할 수 없다: ${strayHead.map((t) => t.raw).join(" ")}`,
     );
   }
-  const planKeys = new Set(groupBundles(planSplit.tail).map((b) => b.key));
-  const missing = groupBundles(liveSplit.tail).filter(
-    (b) => !planKeys.has(b.key),
-  );
-  return { ok: true, missing };
+  const planBundles = groupBundles(planSplit.tail);
+  const liveBundles = groupBundles(liveSplit.tail);
+  const planKeys = new Set(planBundles.map((b) => b.key));
+  const missing = liveBundles.filter((b) => !planKeys.has(b.key));
+  return {
+    ok: true,
+    missing,
+    planOwnedNotes: planOwnedValueNotes(planBundles, liveBundles),
+  };
+}
+
+// 계획 소유 플래그(--repo-root · --watch-dir 등)의 라이브 값이 계획 값과 다르거나
+// 라이브에 중복돼 있으면 등록은 계획 값으로 가되(거부 없음) «라이브 값 → 계획 값»
+// 1줄을 플래그마다 남긴다(HYK-372 2R P2-2 · 책임자 판정 0220 §1-1 ⓑ). 같으면 줄 0.
+function planOwnedValueNotes(planBundles, liveBundles) {
+  const notes = [];
+  for (const pb of planBundles) {
+    if (!pb.key.startsWith("flag:")) continue;
+    const liveSame = liveBundles.filter((b) => b.key === pb.key);
+    if (liveSame.length === 0) continue;
+    const planVal = normalizeValue(pb.vals[0] ?? "");
+    const differs =
+      liveSame.length > 1 ||
+      liveSame.some((b) => normalizeValue(b.vals[0] ?? "") !== planVal);
+    if (!differs) continue;
+    const liveRaw = liveSame.map((b) => b.raws[1] ?? "(값 없음)").join(", ");
+    notes.push(
+      `계획 값 적용: ${pb.key.slice("flag:".length)} 라이브 값 ${liveRaw} → 계획 값 ${pb.raws[1] ?? "(값 없음)"}`,
+    );
+  }
+  return notes;
 }
 
 // 계획의 `/TR` 값 뒤에 보존할 원문 토큰을 덧붙인 새 인자 배열. `/TR`이 없으면 null.
@@ -442,15 +509,20 @@ function resolveRegisterArgs(cli, plan, exec) {
   if (!live.ok) {
     return { stop: { output: live.output, exitCode: live.exitCode } };
   }
+  const ownedNote = live.planOwnedNotes.map((l) => `\n${l}`).join("");
   if (live.missing.length === 0) {
-    return { stop: null, finalArgs: plan.registerArgs, preservedNote: "" };
+    return {
+      stop: null,
+      finalArgs: plan.registerArgs,
+      preservedNote: ownedNote,
+    };
   }
   const listed = live.missing.map((b) => b.raws.join(" "));
   const bullets = listed.map((l) => `  ${l}`).join("\n");
   if (!cli.preserveLiveArgs) {
     return {
       stop: {
-        output: `LIVE_ARGS_WOULD_BE_DROPPED: 라이브 예약 작업 ${plan.taskName} 의 인자 중 계획에 없는 ${listed.length}묶음이 있다 -- 이대로 /F 로 덮어쓰면 조용히 사라진다. 등록하지 않았다(schtasks /Create 호출 0).\n빠질 토큰(라이브 원문 순서):\n${bullets}\n보존하려면 같은 명령에 --preserve-live-args 를 붙여라(계획 인자 뒤에 위 순서대로 덧붙여 등록한다).`,
+        output: `LIVE_ARGS_WOULD_BE_DROPPED: 라이브 예약 작업 ${plan.taskName} 의 인자 중 계획에 없는 ${listed.length}묶음이 있다 -- 이대로 /F 로 덮어쓰면 조용히 사라진다. 등록하지 않았다(schtasks /Create 호출 0).\n빠질 토큰(라이브 원문 순서):\n${bullets}\n보존하려면 같은 명령에 --preserve-live-args 를 붙여라(계획 인자 뒤에 위 순서대로 덧붙여 등록한다).${ownedNote}`,
         exitCode: EXIT_CODE.LIVE_ARGS_REFUSED,
       },
     };
@@ -470,7 +542,7 @@ function resolveRegisterArgs(cli, plan, exec) {
   return {
     stop: null,
     finalArgs: preservedArgs,
-    preservedNote: `\n라이브 인자 ${listed.length}묶음을 보존해 등록했다(계획 인자 뒤, 라이브 원문 순서):\n${bullets}`,
+    preservedNote: `\n라이브 인자 ${listed.length}묶음을 보존해 등록했다(계획 인자 뒤, 라이브 원문 순서):\n${bullets}${ownedNote}`,
   };
 }
 

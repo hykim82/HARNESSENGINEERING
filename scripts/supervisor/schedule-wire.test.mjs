@@ -92,7 +92,7 @@ test("register: with --confirm (mock exec only -- real schtasks never invoked), 
         // 없음»을 주입해 기존 기대(등록 호출 1건)를 그대로 잰다(단언 무변경).
         if (args[0] === "/Query") {
           if (args.includes("/XML")) throw new Error("ERROR: not found");
-          return "";
+          return '"\\Other\\Task","N/A","Ready"\r\n';
         }
         calls.push([cmd, args]);
         return "SUCCESS: registered.";
@@ -423,6 +423,90 @@ test("register(HYK-372) 실행기 앞 옵션(node 옵션)이 계획에 없으면
   assert.equal(creates(fake.calls).length, 0);
 });
 
+// HYK-372 2R P1-1 -- 실행기 앞부분의 «따옴표로 감싼 옵션» · «위치 토큰»도 계획
+// 앞부분에 없으면 조용히 사라지지 않는다(재현 입력은 1R 검토 원문 그대로).
+test('register(HYK-372 2R P1-1) 실행기 앞 «따옴표로 감싼» node 옵션 "--max-old-space-size=4096" 이 계획에 없으면 기본·보존 둘 다 LIVE_READ_FAILED 로 거부하고 토큰을 나열한다 (2/2: 기본, --preserve-live-args)', () => {
+  const xml = liveXml(
+    '--headless -- "C:/Program Files/nodejs/node.exe" "--max-old-space-size=4096" "C:\\work\\repo\\scripts\\supervisor\\watch-run.mjs" --repo-root "C:/work/repo" --watch-dir "D:/watch"',
+  );
+  for (const extra of [[], ["--preserve-live-args"]]) {
+    const fake = fakeSchtasks({ xml });
+    const { exitCode, output } = registerWith(fake, extra);
+    assert.equal(exitCode, EXIT_CODE.LIVE_READ_FAILED, extra.join(" "));
+    assert.match(output, /^LIVE_READ_FAILED/);
+    assert.ok(
+      output.includes('"--max-old-space-size=4096"'),
+      `출력에 소실될 따옴표 옵션이 나열돼야 한다: ${output}`,
+    );
+    assert.equal(creates(fake.calls).length, 0, extra.join(" "));
+  }
+});
+
+test('register(HYK-372 2R P1-1) 실행기 앞 위치 토큰 "C:/pre/loader.mjs" 가 계획에 없으면 기본·보존 둘 다 LIVE_READ_FAILED 로 거부하고 토큰을 나열한다 (2/2: 기본, --preserve-live-args)', () => {
+  const xml = liveXml(
+    '--headless -- "C:/Program Files/nodejs/node.exe" "C:/pre/loader.mjs" "C:\\work\\repo\\scripts\\supervisor\\watch-run.mjs" --repo-root "C:/work/repo" --watch-dir "D:/watch"',
+  );
+  for (const extra of [[], ["--preserve-live-args"]]) {
+    const fake = fakeSchtasks({ xml });
+    const { exitCode, output } = registerWith(fake, extra);
+    assert.equal(exitCode, EXIT_CODE.LIVE_READ_FAILED, extra.join(" "));
+    assert.match(output, /^LIVE_READ_FAILED/);
+    assert.ok(
+      output.includes('"C:/pre/loader.mjs"'),
+      `출력에 소실될 위치 토큰이 나열돼야 한다: ${output}`,
+    );
+    assert.equal(creates(fake.calls).length, 0, extra.join(" "));
+  }
+});
+
+// HYK-372 2R P2-1 -- 키 비교는 정확 일치(watch-run.mjs 인자 루프와 같다). 계획
+// 플래그와 이름이 «비슷한» 토큰(`=` 형태 · 대소문자 변형)과 그 뒤 값 토큰이
+// 계획 플래그로 오인돼 조용히 사라지지 않는다.
+test("register(HYK-372 2R P2-1) 계획 플래그와 이름이 비슷한 --watch-dir=D:/z 는 계획 플래그로 오인되지 않아 뒤 토큰과 한 묶음으로 나열된다 (1/1)", () => {
+  const fake = fakeSchtasks({
+    xml: liveXml(`${LIVE_BASE} --watch-dir=D:/z extra`),
+  });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.LIVE_ARGS_REFUSED);
+  assert.deepEqual(
+    output.split("\n").filter((l) => l.startsWith("  ")),
+    ["  --watch-dir=D:/z extra"],
+  );
+  assert.equal(creates(fake.calls).length, 0);
+});
+
+test('register(HYK-372 2R P2-1) 대소문자 변형 --Watch-Dir "D:/q" 는 계획 플래그로 오인되지 않아 값과 한 묶음으로 나열된다 (1/1)', () => {
+  const fake = fakeSchtasks({
+    xml: liveXml(`${LIVE_BASE} --Watch-Dir "D:/q"`),
+  });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.LIVE_ARGS_REFUSED);
+  assert.deepEqual(
+    output.split("\n").filter((l) => l.startsWith("  ")),
+    ['  --Watch-Dir "D:/q"'],
+  );
+  assert.equal(creates(fake.calls).length, 0);
+});
+
+// HYK-372 2R P2-3 -- /XML 조회 실패 뒤 목록 조회가 «성공»이어도 해석된 행이 0 이면
+// «없음»이 아니라 «조회 실패»다(목록을 읽지 못한 것을 라이브 없음으로 접지 않는다).
+test("register(HYK-372 2R P2-3) /XML 실패 + 작업 목록이 빈 출력(해석된 행 0) -> 없음이 아니라 LIVE_READ_FAILED, 등록 호출 0 (1/1)", () => {
+  const fake = fakeSchtasks({ xmlThrows: "ERROR: denied", list: "" });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.LIVE_READ_FAILED);
+  assert.match(output, /^LIVE_READ_FAILED/);
+  assert.equal(creates(fake.calls).length, 0);
+});
+
+test("register(HYK-372 2R P2-3) /XML 실패 + 작업 목록이 NUL 섞인 출력(UTF-16 을 UTF-8 로 읽은 모양 -- 해석된 행 0) -> LIVE_READ_FAILED, 등록 호출 0 (1/1)", () => {
+  const nulMixed = [...TASK_LISTED].join("\u0000");
+  const fake = fakeSchtasks({ xmlThrows: "ERROR: denied", list: nulMixed });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.LIVE_READ_FAILED);
+  assert.match(output, /^LIVE_READ_FAILED/);
+  assert.equal(creates(fake.calls).length, 0);
+});
+
 test("register(HYK-372) 계획이 이미 가진 플래그는 값이 달라도 값과 함께 건너뛴다(계획의 값이 이긴다) -> 거부 없이 /TR = 계획 원문 (1/1)", () => {
   const xml = liveXml(
     '--headless -- "C:/Program Files/nodejs/node.exe" "C:\\other\\repo\\scripts\\supervisor\\watch-run.mjs" --repo-root "D:/other repo" --watch-dir "D:/other-watch"',
@@ -431,6 +515,39 @@ test("register(HYK-372) 계획이 이미 가진 플래그는 값이 달라도 �
   const { exitCode } = registerWith(fake);
   assert.equal(exitCode, EXIT_CODE.OK);
   assert.equal(trOf(creates(fake.calls)[0]), PLAN_TR);
+  // HYK-372 2R P2-2 -- 위 단언은 무변. 값이 바뀐 플래그마다 «라이브 값 → 계획 값»
+  // 1줄이 출력에 남는다(추가 단언).
+  const again = registerWith(fakeSchtasks({ xml }));
+  assert.deepEqual(
+    again.output.split("\n").filter((l) => l.startsWith("계획 값 적용:")),
+    [
+      '계획 값 적용: --repo-root 라이브 값 "D:/other repo" → 계획 값 "C:\\work\\repo"',
+      '계획 값 적용: --watch-dir 라이브 값 "D:/other-watch" → 계획 값 "D:\\watch"',
+    ],
+  );
+});
+
+test('register(HYK-372 2R P2-2) 계획 플래그가 라이브에 중복(뒤에 한 번 더)돼 있으면 계획 값으로 등록하되 "라이브 값 → 계획 값" 1줄을 남긴다, 거부 없음 (1/1)', () => {
+  const fake = fakeSchtasks({
+    xml: liveXml(`${LIVE_BASE} --watch-dir "D:/override"`),
+  });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.OK);
+  assert.equal(trOf(creates(fake.calls)[0]), PLAN_TR);
+  assert.deepEqual(
+    output.split("\n").filter((l) => l.startsWith("계획 값 적용:")),
+    [
+      '계획 값 적용: --watch-dir 라이브 값 "D:/watch", "D:/override" → 계획 값 "D:\\watch"',
+    ],
+  );
+});
+
+test("register(HYK-372 2R P2-2) 라이브 값이 계획 값과 같으면(경로 구분자만 다름) «라이브 값 → 계획 값» 줄은 0 (1/1)", () => {
+  const fake = fakeSchtasks({ xml: liveXml(LIVE_BASE) });
+  const { exitCode, output } = registerWith(fake);
+  assert.equal(exitCode, EXIT_CODE.OK);
+  assert.equal(output.includes("계획 값 적용:"), false);
+  assert.equal(output.includes("→"), false);
 });
 
 test("register(HYK-372) 플래그의 값이 계획의 다른 값과 같아도 값은 플래그와 한 묶음으로 보존된다 (1/1)", () => {
