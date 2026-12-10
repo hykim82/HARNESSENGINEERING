@@ -1,5 +1,5 @@
 // HYK-319-argcheck-1 (coder-task.md) -- 배달기(관제실 dispatch-worker.ps1)가
-// 저장소 CLI 5개를 부를 때 반드시 넘겨야 하는 인자를 기계가 읽을 수 있는
+// 저장소 CLI 6개를 부를 때 반드시 넘겨야 하는 인자를 기계가 읽을 수 있는
 // 형태로 선언한 곳. 이 파일은 데이터만 담는다(판정 로직은
 // dispatch-arg-contract-core.mjs). 각 CLI 정의는 아래 필드를 쓴다:
 //
@@ -188,5 +188,61 @@ export const CLI_CONTRACTS = Object.freeze([
       "--stall-threshold-ms",
       "--poll-interval-ms",
     ]),
+  }),
+  // HYK-402-seat-bind-s3-2 (S3 인자 계약 등재): 배달기의 S2 블록(관제실
+  // dispatch-worker.ps1 `$seatBindArgs = @($seatBindCliPath, "--record-only",
+  // …)`)이 부르는 역할 결속 CLI. 고정 사본 control-room-dispatch-worker-
+  // 2026-12-07-hyk507-hold-applied.ps1.txt 의 호출 줄에서 실측: 라이브가
+  // 넘기는 인자 = --record-only · --terminal-list · --worktree · --role ·
+  // --registry-path · --handle. seat-role-bind-cli.mjs runRecordOnlyBody 가
+  // «필수»로 요구하는 것 = --terminal-list · --worktree · --role ·
+  // --registry-path(빠지면 RECORD_ONLY_ARGS_MISSING -- 그래도 프로세스는
+  // 종료 0 이라 «죽지» 않는다 -> hard=false). --handle 은 선택 인자라
+  // 필수 선언에 넣지 않고 인식용으로만 둔다(--delivered-at-ms 는 라이브가
+  // 안 넘기는 선택 인자 -- 인식용 목록에도 넣지 않는다).
+  Object.freeze({
+    id: "seat-role-bind-cli",
+    scriptBasename: "scripts/relay/seat-role-bind-cli.mjs",
+    requiredArgs: Object.freeze([
+      Object.freeze({
+        flags: Object.freeze(["--record-only"]),
+        hard: false,
+        note:
+          "CLI 의 필수 인자는 아니다(runSeatRoleBindCli: 이 플래그가 없으면 " +
+          "S1 선별 모드로 가 사용법 오류 없이 REFUSED/SELECTED 문장을 낸다). " +
+          "그런데도 선언 유지: 배달기 호출에서 이 플래그가 빠지면 stdout 이 " +
+          '{"seat_bind":…} JSON 이 아니게 되어 S2 블록이 BIND_OUTPUT_UNREADABLE 로 ' +
+          "접히고, S3 의 표지 뒤 차단 필드(enforce_block)도 영원히 나오지 않는다 -- " +
+          "«조용히 기록만 하다가 차단이 꺼져 있는» 모양이라 이 검사기의 " +
+          "존재 이유(안 죽지만 사고로 이어지는 누락)에 그대로 해당한다.",
+      }),
+      Object.freeze({
+        flags: Object.freeze(["--terminal-list"]),
+        hard: false,
+        note:
+          "runRecordOnlyBody 실측: 빠지면 RECORD_ONLY_ARGS_MISSING(verdict " +
+          "ERROR · 종료 0). 프로세스는 안 죽지만 «판정 못 함 = 기록만»으로 " +
+          "접혀 차단이 영원히 안 걸리므로 선언 유지.",
+      }),
+      Object.freeze({
+        flags: Object.freeze(["--worktree"]),
+        hard: false,
+        note: "--terminal-list 와 같은 사유(RECORD_ONLY_ARGS_MISSING · 종료 0).",
+      }),
+      Object.freeze({
+        flags: Object.freeze(["--role"]),
+        hard: false,
+        note: "--terminal-list 와 같은 사유(RECORD_ONLY_ARGS_MISSING · 종료 0).",
+      }),
+      Object.freeze({
+        flags: Object.freeze(["--registry-path"]),
+        hard: false,
+        note:
+          "--terminal-list 와 같은 사유(RECORD_ONLY_ARGS_MISSING · 종료 0). " +
+          "표지(seat-role-bind-enforce.json) 위치도 이 인자의 폴더에서 정해지므로 " +
+          "더욱 필수다.",
+      }),
+    ]),
+    recognitionOnlyFlags: Object.freeze(["--handle"]),
   }),
 ]);

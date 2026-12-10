@@ -1355,6 +1355,11 @@ export const ENFORCEMENT_CHECK_FILES = [
   // absent on an installed target they were ENOENT.
   "fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
   "fixtures/control-room-dispatch-worker-2026-12-01-hyk507-judge-root-applied.ps1.txt",
+  // HYK-402-seat-bind-s3-2: control-room-patch-canonical-sync.mjs registers this
+  // S3 enforce-marker applied fixture as a pinned-fingerprint copy and reads it
+  // BY PATH (ctx.readFile) -- absent on an installed target it would be ENOENT
+  // (same PR #402 CI-red shape as the two fixtures above).
+  "fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
   "hyk400-receiver-probe-runner.mjs",
   "fixtures/hyk400-hostile-different-meaning.mjs.txt",
   "fixtures/hyk400-hostile-hang.mjs.txt",

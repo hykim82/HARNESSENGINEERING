@@ -1,10 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { readRegistryDiagnostics } from "../check/seat-origin-registry.mjs";
 import {
   SEAT_BIND_REASON,
   KNOWN_SEAT_ROLES,
   DELIVERY_BIND_VERDICT,
+  SEAT_BIND_ENFORCE_FIELD,
+  SEAT_BIND_ENFORCE_MARKER_FILE,
+  classifyEnforceMarker,
   decideSeatBindAtDelivery,
+  enforceBlockReason,
   normalizeRole,
   parseTerminalListText,
   selectRoleBoundSeat,
@@ -33,6 +38,13 @@ import {
 // 한 줄 JSON `{"seat_bind":{verdict,reason,...}}` 의 verdict 가 말한다). 어떤 경우에도
 // 배달기를 막지 않는다: 판정 실패는 ERROR · 근거 없음은 UNDECIDABLE 로 «적힌다».
 // S1 의 거부 문면 대신 쓰는 패치는 docs/control-room-patches/HYK-402-seat-role-bind-s2.md.
+//
+// HYK-402 S3 (seat-bind-s3-2): 표지 뒤 «차단 신호»(기본 꺼짐). `--registry-path` 와
+// 같은 폴더의 `seat-role-bind-enforce.json` 이 «JSON 객체 ∧ enabled 정확히 불리언
+// true» 이고 판정이 MISMATCH 일 때만 stdout JSON 의 seat_bind 객체에 필드
+// `enforce_block`(값 = 판정 사유)이 «더해진다». 종료 코드는 그래도 0 -- 라이브 블록은
+// 종료 코드를 버린다. 표지가 없거나 켜짐이 아니면 출력 바이트는 S2 와 같다. 이 필드를
+// 읽어 배달을 멈추는 편집은 docs/control-room-patches/HYK-402-seat-role-bind-s3-enforce-marker.md.
 
 export const USAGE =
   "usage: seat-role-bind-cli.mjs --terminal-list <json file> --worktree <path> --role <CODER|REVIEW|VERIFY|PM> --registry-path <jsonl> [--handle <handle>]\n" +
@@ -341,13 +353,38 @@ function runRecordOnlyBody(argv) {
     handle: parsed.handle,
     deliveredAtMs,
   });
+  // S3: 표지가 켜졌고 MISMATCH 일 때만 차단 필드를 «더한다». 표지는 MISMATCH 일
+  // 때만 읽는다(그 밖의 판정은 파일을 열지도 않는다). 종료 코드는 그대로 0.
+  const block =
+    d.verdict === DELIVERY_BIND_VERDICT.MISMATCH
+      ? enforceBlockReason(
+          d.verdict,
+          d.reason,
+          readEnforceMarker(parsed.registryPath),
+        )
+      : null;
   return recordOnlyVerdict(d.verdict, d.reason, {
     candidates: d.candidates,
     delivered_at_ms: deliveredAtMs,
     registry_records: registry.records.length,
     registry_corrupted_lines: registry.corruptedLineCount,
     ...(d.selectReason ? { select_reason: d.selectReason } : {}),
+    ...(block !== null ? { [SEAT_BIND_ENFORCE_FIELD]: block } : {}),
   });
+}
+
+// 표지 파일 = `--registry-path` 와 같은 폴더의 고정 이름(새 CLI 인자 없음). 읽기에
+// 실패하면(없음 · 권한 · 디렉터리) «꺼짐»이다.
+function readEnforceMarker(registryPath) {
+  try {
+    const text = readFileSync(
+      join(dirname(registryPath), SEAT_BIND_ENFORCE_MARKER_FILE),
+      "utf8",
+    );
+    return classifyEnforceMarker(text);
+  } catch {
+    return classifyEnforceMarker(null, true);
+  }
 }
 
 // 어떤 예외도 «종료코드 0 + ERROR JSON» 으로 접는다(배달기를 막지 않는다).

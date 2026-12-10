@@ -11,8 +11,8 @@ import { runContractCheck, REASON } from "./dispatch-arg-contract-core.mjs";
 import { CLI_CONTRACTS } from "./dispatch-arg-contract-registry.mjs";
 
 // ---------------------------------------------------------------------------
-// 합성 배달기 원문 빌더 -- 관제실 dispatch-worker.ps1의 실측 다섯 호출
-// 모양(직접 호출 3개 + 배열 리터럴 2개, 그중 하나는 함수 매개변수로
+// 합성 배달기 원문 빌더 -- 관제실 dispatch-worker.ps1의 실측 여섯 호출
+// 모양(직접 호출 3개 + 배열 리터럴 3개, 그중 하나는 함수 매개변수로
 // 이름이 바뀌는 간접 결속)을 그대로 축소 재현한다. `omit`에 담긴 플래그
 // 문자열은 해당 호출문에서 통째로 빠진다(값 토큰까지 같이 빠짐 -- 실제
 // 배달기에서 "인자를 빠뜨리는" 실수와 같은 모양).
@@ -32,6 +32,7 @@ function buildSyntheticScript(omit = new Set()) {
   const R = "dispatch-receipt-cli";
   const S = "dispatch-worker-seat-proof-gate";
   const C = "dispatch-start-confirm-cli";
+  const B = "seat-role-bind-cli";
   return `
 # 예시 설명 주석(아래 진짜 호출문을 그대로 인용) -- 이 줄은 판정 대상이
 # 아니어야 한다: & node $gateScript --expect-repo-root $Worktree
@@ -57,6 +58,9 @@ $confirmArgs = @(
   ${flagPair(C, "--dispatched-at-ms", "$confirmDispatchedAtMs", omit)},
   ${flagPair(C, "--notify-dir", "$confirmNotifyDir", omit)}
 )
+
+$seatBindCliPath = Join-Path $Worktree "scripts/relay/seat-role-bind-cli.mjs"
+$seatBindArgs = @($seatBindCliPath,${flagPair(B, "--record-only", "$seatBindMode", omit)},${flagPair(B, "--terminal-list", "$seatBindListPath", omit)},${flagPair(B, "--worktree", "$Worktree", omit)},${flagPair(B, "--role", "$Role", omit)},${flagPair(B, "--registry-path", "$seatBindRegistryPath", omit)},${flagPair(B, "--handle", "$handle", omit)})
 `;
 }
 
@@ -91,10 +95,10 @@ function allRequiredFlagEntries() {
 // ---------------------------------------------------------------------------
 // (1) 완전판 -- 전부 통과 (표본 1건).
 // ---------------------------------------------------------------------------
-test("(합성-1) 완전판 배달기 원문 -- 5개 CLI 전부 PASS, 전체 ALL_OK", () => {
+test("(합성-1) 완전판 배달기 원문 -- 6개 CLI 전부 PASS, 전체 ALL_OK", () => {
   const result = runContractCheck(buildSyntheticScript());
   assert.equal(result.ok, true);
-  assert.equal(result.findings.length, 5);
+  assert.equal(result.findings.length, 6);
   for (const f of result.findings) {
     assert.equal(f.reasonCode, REASON.PASS, `${f.id}: ${f.detail}`);
   }
@@ -121,7 +125,7 @@ test(`(합성-2, 표본 ${REQUIRED_ENTRIES.length}건) 필수 항목을 하나�
       finding.missing.includes(missingLabel),
       `cli=${cliId} flag=${flag} not listed in missing=[${finding.missing.join(",")}]`,
     );
-    // 다른 4개 CLI는 그대로 PASS -- 한 인자 누락이 엉뚱한 CLI로 새지 않는다.
+    // 다른 5개 CLI는 그대로 PASS -- 한 인자 누락이 엉뚱한 CLI로 새지 않는다.
     for (const other of result.findings) {
       if (other.id === cliId) continue;
       assert.equal(
@@ -271,8 +275,8 @@ test("(§2-5 실물 1회) 현재 관제실 dispatch-worker.ps1을 읽기로 대�
   // 못박지 않는다(관제실이 바뀌면 이 시험도 그 변화를 그대로 보고해야
   // 하므로 assert.equal(result.ok, true)로 고정하지 않는다). 대신 판정이
   // 각 CLI마다 PASS 아니면 명확한 사유 하나로 떨어지는지만 구조적으로
-  // 확인한다(코어가 예외 없이 5개 전부에 대해 답을 낸다는 계약).
-  assert.equal(result.findings.length, 5);
+  // 확인한다(코어가 예외 없이 6개 전부에 대해 답을 낸다는 계약).
+  assert.equal(result.findings.length, 6);
   for (const f of result.findings) {
     assert.ok(Object.values(REASON).includes(f.reasonCode));
   }

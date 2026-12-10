@@ -502,6 +502,64 @@ export function decideSeatBindAtDelivery({
   return { verdict, reason, selectReason: decision.reason, ...base };
 }
 
+// ---- S3: 표지 뒤 «차단 신호» (기본 꺼짐) ----------------------------------------
+//
+// 관제실 표지 파일 `seat-role-bind-enforce.json`(`--registry-path` 와 같은 폴더)이
+// «JSON 객체 ∧ enabled 가 정확히 불리언 true» 일 때만 켜진다(judge-root-guard 와
+// 같은 꼴 · 복제 · 공용으로 뽑지 않는다). 켜졌고 판정이 MISMATCH 일 때만
+// record-only 출력 JSON 에 차단 필드 `enforce_block`(값 = 판정 사유) 이 더해진다.
+// 그 밖(표지 없음 · 빈 · 깨진 JSON · 배열 · 문자열 · "true" · 1 · false ·
+// {"enabled":false}) · MATCH · UNDECIDABLE · ERROR 는 필드를 더하지 않는다 --
+// 출력 바이트가 S2 와 같다. ⛔종료 코드는 건드리지 않는다(언제나 0): 라이브 S2
+// 블록은 CLI 를 `Start-Job` 으로 불러 종료 코드를 버린다 -- 신호는 stdout 뿐이다.
+export const SEAT_BIND_ENFORCE_MARKER_FILE = "seat-role-bind-enforce.json";
+export const SEAT_BIND_ENFORCE_FIELD = "enforce_block";
+
+// 표지 원문 -> { body } (본문이 있음) | { token } (꺼짐 사유). BOM 은 벗긴다(Windows
+// PowerShell 5.1 의 `-Encoding utf8` 는 BOM 을 쓴다).
+function markerBodyOf(markerText, markerReadFailed) {
+  if (markerReadFailed === true) return { token: "UNREADABLE" };
+  if (markerText === null || markerText === undefined)
+    return { token: "ABSENT" };
+  if (typeof markerText !== "string") return { token: "UNREADABLE" };
+  const body =
+    markerText.charCodeAt(0) === 0xfeff ? markerText.slice(1) : markerText;
+  return body.trim() === "" ? { token: "EMPTY" } : { body };
+}
+
+// 본문 -> { parsed } (JSON 객체) | { token } (꺼짐 사유).
+function markerObjectOf(body) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { token: "NOT_JSON" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+    return { token: "NOT_OBJECT" };
+  return { parsed };
+}
+
+// -> { on: boolean, token: string }. 켜짐은 «JSON 객체 ∧ enabled === true» 하나뿐.
+export function classifyEnforceMarker(markerText, markerReadFailed = false) {
+  const off = (token) => Object.freeze({ on: false, token });
+  const text = markerBodyOf(markerText, markerReadFailed);
+  if (text.token) return off(text.token);
+  const obj = markerObjectOf(text.body);
+  if (obj.token) return off(obj.token);
+  if (!Object.prototype.hasOwnProperty.call(obj.parsed, "enabled"))
+    return off("ENABLED_KEY_MISSING");
+  if (obj.parsed.enabled !== true) return off("ENABLED_NOT_TRUE");
+  return Object.freeze({ on: true, token: "ENABLED" });
+}
+
+// 차단 필드 값(= 판정 사유 문자열) 또는 null. MISMATCH ∧ 표지 켜짐일 때만 값이 있다.
+export function enforceBlockReason(verdict, reason, marker) {
+  if (verdict !== DELIVERY_BIND_VERDICT.MISMATCH) return null;
+  if (!marker || marker.on !== true) return null;
+  return typeof reason === "string" && reason !== "" ? reason : "MISMATCH";
+}
+
 // ---- 읽기 전용 집계: 지난 영수증 x 등록부 ---------------------------------
 
 export const RECEIPT_VERDICT = Object.freeze({

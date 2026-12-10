@@ -64,6 +64,12 @@ const EXPECTED_SNAPSHOT_VERDICTS = Object.freeze({
   "dispatch-receipt-cli": { reasonCode: REASON.PASS },
   "dispatch-worker-seat-proof-gate": { reasonCode: REASON.PASS },
   "dispatch-start-confirm-cli": { reasonCode: REASON.PASS },
+  // HYK-402-seat-bind-s3-2: 08-20 사본은 S2(역할 결속 «기록만» 블록) 이전이라
+  // seat-role-bind-cli 를 부르는 호출이 아예 없다. 점수 폴백이 인식 플래그
+  // 하나(`--role`)만 맞는 다른 CLI 의 창 둘을 같은 점수 1 로 잡아 동점 ->
+  // CALL_SITE_AMBIGUOUS(판정 불가 = 통과 아님)로 떨어진다(2026-12-09 실측
+  // · 동점 후보 창 2개). PASS 가 아니다 -- 이 스냅샷은 라이브가 아니다.
+  "seat-role-bind-cli": { reasonCode: REASON.CALL_SITE_AMBIGUOUS },
 });
 
 test("스냅샷 픽스처 자체가 뜬 시점의 원본과 여전히 바이트 동일하다(복사 상함 없음 자체 확인)", () => {
@@ -76,9 +82,20 @@ test("스냅샷 픽스처 자체가 뜬 시점의 원본과 여전히 바이트 
   );
 });
 
-test("스냅샷 계약: 오늘의 실물 배달기 사본을 대조하면 dispatch-gate-decision이 MISSING_ARGS(--admission-ledger-path)이고 나머지 4개는 PASS다", () => {
+test("스냅샷 계약: 오늘의 실물 배달기 사본을 대조하면 dispatch-gate-decision이 MISSING_ARGS(--admission-ledger-path)이고 나머지 4개는 PASS · seat-role-bind-cli 는 CALL_SITE_AMBIGUOUS다", () => {
   const scriptText = readFileSync(SNAPSHOT_PATH, "utf8");
   const result = runContractCheck(scriptText);
+  // HYK-402-seat-bind-s3-3 (판정 1722 3-2): 아래 반복은 «각 finding 에 기대값이
+  // 있다» 방향만 본다(기대표에는 있는데 finding 에 없는 id 는 못 잡는다). 그래서
+  // 사본에서 나오는 판정 id 집합이 «정확히 여섯» 임을 손으로 적은 리터럴로 못박는다.
+  assert.deepEqual(result.findings.map((f) => f.id).sort(), [
+    "admission-cli-admit",
+    "dispatch-gate-decision",
+    "dispatch-receipt-cli",
+    "dispatch-start-confirm-cli",
+    "dispatch-worker-seat-proof-gate",
+    "seat-role-bind-cli",
+  ]);
   for (const finding of result.findings) {
     const expected = EXPECTED_SNAPSHOT_VERDICTS[finding.id];
     assert.ok(expected, `스냅샷 기대 판정에 '${finding.id}' 항목이 없다`);

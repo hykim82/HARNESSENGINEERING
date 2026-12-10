@@ -402,6 +402,9 @@ const HOLD_DOC_REL =
   "docs/control-room-patches/HYK-507-judge-root-dispatch-worker-seatproof-HOLD.md";
 const NEW_FIXTURE_REL =
   "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt";
+// HYK-402-seat-bind-s3-2: S3 표지 뒤 차단 패치(편집이 지문 래퍼 함수 «밖»)를 12-07 사본에 적용한 고정 사본.
+const S3_ENFORCE_FIXTURE_REL =
+  "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt";
 const OLD_HYK271_FIXTURE_REL =
   "scripts/check/fixtures/control-room-dispatch-worker-2026-09-01-hyk271-wire-applied.ps1.txt";
 const OLD_HYK327_FIXTURE_REL =
@@ -579,7 +582,7 @@ test("EXEMPTIONS(판정 1258 3-1): 정확히 1줄 · HYK-271 문서 · 새 키 0
   assert.match(e.reason, /1258/);
 });
 
-test("신정본: 면제를 빼면 HYK-271 문서는 등록 사본 전부(2/2)에서 CANONICAL_NOT_SYNCED(적용 결과 910dfbcd ≠ 64e900c5) · 면제를 두면 OK_EXEMPT 이고 사유가 후계 문서를 가리킨다", async () => {
+test("신정본: 면제를 빼면 HYK-271 문서는 등록 사본 전부(3/3)에서 CANONICAL_NOT_SYNCED(적용 결과 910dfbcd ≠ 64e900c5) · 면제를 두면 OK_EXEMPT 이고 사유가 후계 문서를 가리킨다", async () => {
   const bare = await judgeDocAgainstPinnedFunction(
     REAL_DOC_TEXT,
     HYK271_DOC_REL,
@@ -587,7 +590,8 @@ test("신정본: 면제를 빼면 HYK-271 문서는 등록 사본 전부(2/2)에
     { repoRoot, exemptions: [] },
   );
   assert.equal(bare.reasonCode, REASON.CANONICAL_NOT_SYNCED);
-  assert.match(bare.detail, /2\/2/);
+  assert.match(bare.detail, /3\/3/);
+  assert.ok(bare.detail.includes(S3_ENFORCE_FIXTURE_REL));
   assert.ok(bare.detail.includes(`after=${OLD_CANONICAL_SHA256}`));
   assert.ok(bare.detail.includes(NEW_CANONICAL_SHA256));
 
@@ -601,11 +605,15 @@ test("신정본: 면제를 빼면 HYK-271 문서는 등록 사본 전부(2/2)에
   assert.ok(exempt.detail.includes(HOLD_DOC_REL));
 });
 
-test("보상 칸(판정 1258 3-3 · V1): 등록 사본은 정확히 2개(canonical.json · HOLD 적용 고정 사본)이고 전부의 지문 = canonical.json sha256 = 손으로 적은 64e900c5", async () => {
+test("보상 칸(판정 1258 3-3 · V1): 등록 사본은 정확히 3개(canonical.json · HOLD 적용 고정 사본 · S3 표지 뒤 차단 적용 고정 사본)이고 전부의 지문 = canonical.json sha256 = 손으로 적은 64e900c5", async () => {
   const entry = PINNED_FUNCTION_REGISTRY[0];
   assert.deepEqual(
     entry.copies.map((c) => c.id),
-    ["scripts/check/seat-proof-wrapper-canonical.json:sha256", NEW_FIXTURE_REL],
+    [
+      "scripts/check/seat-proof-wrapper-canonical.json:sha256",
+      NEW_FIXTURE_REL,
+      S3_ENFORCE_FIXTURE_REL,
+    ],
   );
   assert.equal(
     JSON.parse(readFileSync(join(repoRoot, CANONICAL_REL), "utf8")).sha256,
@@ -634,6 +642,7 @@ for (const copy of PINNED_FUNCTION_REGISTRY[0].copies) {
 test("MENTION_BASELINE(정본 승계): HOLD 적용 고정 사본 = copy · 910dfbcd 시절 3개(fixtures.mjs · 09-01 · 08-20) = reference + 사유가 옛 지문과 후계 HOLD 문서를 이름으로", () => {
   const byPath = new Map(MENTION_BASELINE.map((e) => [e.relPath, e]));
   assert.equal(byPath.get(NEW_FIXTURE_REL).role, "copy");
+  assert.equal(byPath.get(S3_ENFORCE_FIXTURE_REL).role, "copy");
   for (const rel of [
     "scripts/check/seat-proof-wrapper-fixtures.mjs",
     OLD_HYK271_FIXTURE_REL,

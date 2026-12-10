@@ -150,6 +150,29 @@ export const PINNED_FUNCTION_REGISTRY = Object.freeze([
           }
         },
       }),
+      // HYK-402-seat-bind-s3-2: the S3 enforce-marker patch applied to the
+      // 12-07 fixture (the one new edit sits OUTSIDE the fingerprinted wrapper
+      // body, so this copy must keep the same 64e900c5).
+      Object.freeze({
+        id: "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
+        relPath:
+          "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
+        getHash: (ctx) => {
+          try {
+            return fingerprintOf(
+              extractAllFunctionBodies,
+              ctx.readFile(
+                join(
+                  ctx.repoRoot,
+                  "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
+                ),
+              ),
+            );
+          } catch {
+            return null;
+          }
+        },
+      }),
     ]),
   }),
 ]);
@@ -167,6 +190,12 @@ export const MENTION_BASELINE = Object.freeze([
   {
     relPath:
       "scripts/check/fixtures/control-room-dispatch-worker-2026-12-07-hyk507-hold-applied.ps1.txt",
+    role: "copy",
+  },
+  // HYK-402-seat-bind-s3-2: S3 표지 뒤 차단 패치 적용본 -- 편집이 지문 래퍼 함수 «밖»이라 같은 지문 64e900c5 를 지켜야 하는 등록 복사본.
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
     role: "copy",
   },
   // -- HYK-507-canonical-fp-2 (판정 1258 정본 승계): the three copies below
