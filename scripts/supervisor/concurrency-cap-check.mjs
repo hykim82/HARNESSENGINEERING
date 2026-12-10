@@ -15,6 +15,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   readConcurrencyCap,
+  readCapPolicy,
+  resolveEffectiveCap,
+  readOverrideFile,
+  defaultRefExists,
+  CAP_OVERRIDE_STATUS,
   CONCURRENCY_CAP_REASON,
 } from "./concurrency-cap-adapter.mjs";
 
@@ -26,11 +31,51 @@ export const EXIT_CODE = Object.freeze({
   FAILED: 1,
 });
 
-// formatConcurrencyCapCheck({capPath, readFn}) -> {output, exitCode}
+function failedLine(capPath, result) {
+  return {
+    output: `concurrency-cap-check: file=${capPath} FAILED reason=${result.reason} detail=${result.detail}`,
+    exitCode: EXIT_CODE.FAILED,
+  };
+}
+
+// 사람이 한 줄로 읽는 덮어쓰기 판정(읽기 전용 -- 아무것도 쓰지 않는다).
+function formatWithOverride(args, capPath) {
+  const policy = readCapPolicy({ capPath, readFn: args.readFn });
+  if (!policy.ok) return failedLine(capPath, policy);
+  const resolved = resolveEffectiveCap({
+    repo: {
+      cap: policy.cap,
+      ceiling: policy.ceiling,
+      maxHours: policy.maxHours,
+    },
+    overrideText: readOverrideFile(args.overridePath, args.overrideReadFn),
+    now: args.now ?? new Date().toISOString(),
+    refExists: args.refExists ?? defaultRefExists,
+  });
+  if (!resolved.ok) return failedLine(capPath, resolved);
+  const shown =
+    resolved.status !== CAP_OVERRIDE_STATUS.APPLIED &&
+    resolved.status !== CAP_OVERRIDE_STATUS.ABSENT;
+  const detail = shown ? ` detail=${resolved.detail}` : "";
+  return {
+    output:
+      `concurrency-cap-check: file=${capPath} global_hard_cap=${resolved.repo}` +
+      ` ceiling=${resolved.ceiling ?? "unset"} override=${resolved.status}` +
+      ` applied=${resolved.applied} expires=${resolved.expires ?? "-"}` +
+      ` ext=${resolved.extensionCount ?? "-"}` +
+      ` reason_ref=${resolved.reasonRef ?? "-"}${detail}`,
+    exitCode: EXIT_CODE.OK,
+  };
+}
+
+// formatConcurrencyCapCheck({capPath, readFn, overridePath, overrideReadFn,
+//   now, refExists}) -> {output, exitCode}
 //
 // capPath/readFn은 시험 주입용(기본은 실제 값 파일 + fs.readFileSync).
+// overridePath 가 «없으면» 출력은 예전과 바이트가 같다(HYK-474 조각 A).
 export function formatConcurrencyCapCheck(args = {}) {
   const capPath = args.capPath ?? DEFAULT_CAP_PATH;
+  if (args.overridePath) return formatWithOverride(args, capPath);
   const result = readConcurrencyCap({ capPath, readFn: args.readFn });
   if (result.ok) {
     return {
@@ -38,10 +83,13 @@ export function formatConcurrencyCapCheck(args = {}) {
       exitCode: EXIT_CODE.OK,
     };
   }
-  return {
-    output: `concurrency-cap-check: file=${capPath} FAILED reason=${result.reason} detail=${result.detail}`,
-    exitCode: EXIT_CODE.FAILED,
-  };
+  return failedLine(capPath, result);
+}
+
+// `--override-path <file>` 한 쌍만 읽는다(모르는 인자는 무시 -- 예전과 같다).
+function parseOverridePath(argv) {
+  const i = argv.indexOf("--override-path");
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : undefined;
 }
 
 const invokedDirectly =
@@ -50,7 +98,9 @@ const invokedDirectly =
     .replace(/\\/g, "/")
     .endsWith("scripts/supervisor/concurrency-cap-check.mjs");
 if (invokedDirectly) {
-  const { output, exitCode } = formatConcurrencyCapCheck();
+  const { output, exitCode } = formatConcurrencyCapCheck({
+    overridePath: parseOverridePath(process.argv.slice(2)),
+  });
   console.log(output);
   process.exit(exitCode);
 }
