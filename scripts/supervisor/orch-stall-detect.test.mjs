@@ -431,16 +431,20 @@ test("runOrchStallDetect: synthetic STALLED pledges file (artifact never appeare
 });
 
 test("runOrchStallDetect: unreadable pledges file (path given but not readable) -> UNDECIDABLE exit code, no throw", () => {
-  assert.doesNotThrow(() => {
-    const { result, exitCode } = runOrchStallDetect([
-      "--pledges",
-      join(tmpdir(), "definitely-does-not-exist-orch-stall.json"),
-    ]);
-    assert.equal(result.verdict, ORCH_PROGRESS_VERDICT.UNDECIDABLE);
-    assert.equal(
-      exitCode,
-      EXIT_CODE_BY_VERDICT[ORCH_PROGRESS_VERDICT.UNDECIDABLE],
-    );
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 폴더 안의 없는 파일을 «읽을 수 없는 pledges 경로» 로 준다.
+  withTempDir("hyk510-orch-stall-absent-", (dir) => {
+    assert.doesNotThrow(() => {
+      const { result, exitCode } = runOrchStallDetect([
+        "--pledges",
+        join(dir, "definitely-does-not-exist-orch-stall.json"),
+      ]);
+      assert.equal(result.verdict, ORCH_PROGRESS_VERDICT.UNDECIDABLE);
+      assert.equal(
+        exitCode,
+        EXIT_CODE_BY_VERDICT[ORCH_PROGRESS_VERDICT.UNDECIDABLE],
+      );
+    });
   });
 });
 

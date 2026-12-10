@@ -18,6 +18,40 @@ function repoRoot() {
   }).trim();
 }
 const ROOT = repoRoot();
+
+// HYK-510: 대부분의 칸은 runWatchOnce 에 실제 저장소 루트를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(join(tmpdir(), "hyk510-reach-root-"));
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const NOW_MS = Date.parse("2026-08-05T00:00:00+09:00");
 
 function tmpWatchDir() {
@@ -42,7 +76,7 @@ test("notifyDir supplied: a run whose detector output is anomalous writes a noti
   const notifyDir = join(watchDir, "받는함-테스트");
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => idleAbandonedExec(),
@@ -92,7 +126,7 @@ test("HYK-240 §4c 실증: a synthetic binding-axis MISMATCH surfaces in the mor
   const notifyDir = join(watchDir, "받는함-binding-테스트");
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => bindingMismatchExec(),
@@ -125,7 +159,7 @@ test("notifyDir omitted (default): reach step is skipped entirely -- no morning-
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => idleAbandonedExec(),
@@ -147,7 +181,7 @@ test("HYK-198-capwire-2 §2: an unreadable concurrency-cap.json surfaces in the 
   const missingCapPath = join(watchDir, "does-not-exist-concurrency-cap.json");
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -181,8 +215,15 @@ test("HYK-198-capwire-2 §2: an unreadable concurrency-cap.json surfaces in the 
 test("HYK-198-capwire-2 §2-4: a healthy cap read (verdict=DECIDED) never appears in the morning report -- 'DECIDED' string is never human-visible (1/1)", () => {
   const watchDir = tmpWatchDir();
   try {
+    // HYK-510: 이 칸은 «실제 저장소에 커밋된 concurrency-cap.json 이 정상으로
+    // 읽힌다» 를 재므로 repoRoot 는 실제 저장소(ROOT)로 둔다(커밋된 파일이라 그날
+    // 상태에 안 갈린다). 중단 종결 축이 읽는 .harness 만 합성 루트의 빈 .harness
+    // 로 돌린다(실제 .harness/aborts 를 읽지 않게).
     const result = runWatchOnce({
       repoRoot: ROOT,
+      blockedTerminationScan: {
+        harnessDir: join(SYNTHETIC_ROOT, ".harness"),
+      },
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -216,7 +257,7 @@ test("reach step failure (unwritable notifyDir) does not throw and does not stop
   try {
     // notifyDir points at a path that a bogus mkdirFn injection will reject.
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => idleAbandonedExec(),

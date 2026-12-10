@@ -876,10 +876,14 @@ test("F2 없음 -> off ABSENT(감시 폴더 없음 · 폴더 인자 없음 포�
     on: false,
     reason: R().ABSENT,
   });
-  assert.deepEqual(judge(join(tmpdir(), "nc-lb-no-such-dir-xyz")), {
-    on: false,
-    reason: R().ABSENT,
-  });
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신 합성 부모 폴더 안의 없는 하위 폴더.
+  assert.deepEqual(
+    judge(join(tmpDir("hyk510-lb-absent-"), "nc-lb-no-such-dir-xyz")),
+    {
+      on: false,
+      reason: R().ABSENT,
+    },
+  );
   assert.deepEqual(judge(undefined), { on: false, reason: R().ABSENT });
   assert.deepEqual(judge(""), { on: false, reason: R().ABSENT });
 });

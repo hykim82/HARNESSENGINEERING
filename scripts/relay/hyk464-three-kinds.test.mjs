@@ -1350,12 +1350,21 @@ test("HYK-464-3kinds 실 git: 이진 변경 2개는 --binary 로 서로 다른 p
 });
 
 test("HYK-464-3kinds 기본 patchIdFn: 잘못된 cwd 면 던진다 (관측 안 됨으로 접힌다)", () => {
-  assert.throws(() =>
-    watchRun.defaultPatchIdFn(
-      ["log", "-p", "--binary", "--no-merges", "HEAD"],
-      path.join(tmpdir(), "nc-hyk464-3k-does-not-exist"),
-    ),
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 부모 폴더 안의 없는 하위 폴더를 «잘못된 cwd» 로 준다.
+  const absentParent = fs.mkdtempSync(
+    path.join(tmpdir(), "nc-hyk464-3k-absent-"),
   );
+  try {
+    assert.throws(() =>
+      watchRun.defaultPatchIdFn(
+        ["log", "-p", "--binary", "--no-merges", "HEAD"],
+        path.join(absentParent, "nc-hyk464-3k-does-not-exist"),
+      ),
+    );
+  } finally {
+    fs.rmSync(absentParent, { recursive: true, force: true });
+  }
 });
 
 // ═══════════════════ 어댑터: observePmReceiptBinding (주입형 · 합성 파일 맵) ═══════════════════

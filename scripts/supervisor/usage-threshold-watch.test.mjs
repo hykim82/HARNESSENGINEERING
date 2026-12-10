@@ -11,13 +11,42 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
 import * as watchRun from "./watch-run.mjs";
 import { defaultHudDir } from "./usage-threshold-wire.mjs";
 
-const ROOT = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-  encoding: "utf8",
-}).trim();
+// HYK-510: runWatchOnce 에 실제 저장소 루트를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(join(os.tmpdir(), "hyk510-usage-root-"));
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(os.tmpdir(), "hyk510-guard-"));
+  try {
+    const result = watchRun.runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 
 // 실제 홈(~/.claude)을 읽지 않게 이 시험 프로세스의 «홈» 자체를 합성 디렉터리로
 // 돌린다 -- 프로덕션 회차 안의 기존 한도 정지 단계(rate-limit-stall)도
@@ -79,7 +108,7 @@ function writeHud(hudDir, role, fields) {
 
 function cycle(d, now = NOW, extra = {}) {
   return runWatchOnce({
-    repoRoot: ROOT,
+    repoRoot: SYNTHETIC_ROOT,
     watchDir: d.watchDir,
     notifyDir: d.notifyDir,
     now,
@@ -412,7 +441,7 @@ test("opt-in 아님(usageThreshold 생략) -> 단계 미실행: 통지 0 · 상�
   withSandbox((d) => {
     writeHud(d.hudDir, "ORCH", { ctx: 99, seven_day: 99 });
     const r = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir: d.watchDir,
       notifyDir: d.notifyDir,
       now: NOW,
@@ -432,7 +461,7 @@ test("notifyDir 이 없으면 단계 미실행(상태가 통지 없이 전진하
   withSandbox((d) => {
     writeHud(d.hudDir, "ORCH", { ctx: 99 });
     const r = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir: d.watchDir,
       now: NOW,
       execFn: () => OK_DETECTOR,

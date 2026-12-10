@@ -1496,8 +1496,12 @@ test("HYK-189 (e) mutation M3: removing non-zero exit propagation on failure -> 
 // 비정상 종료하는 경우까지 규정한다).
 // ---------------------------------------------------------------------------
 test("HYK-189 (h) CLI: spawning a nonexistent script path exits 1 too, but must not be misread as a legitimate handshake failure -- distinguishable only by stderr shape, not exit code", () => {
-  const bogusPath = join(tmpdir(), "relay-handshake-does-not-exist.mjs");
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 폴더 안의 없는 스크립트 경로를 준다(자식 node 가 그 경로를 못 찾는 같은 조건).
+  const absentParent = mkdtempSync(join(tmpdir(), "relay-handshake-absent-"));
+  const bogusPath = join(absentParent, "relay-handshake-does-not-exist.mjs");
   const res = spawnSync(process.execPath, [bogusPath], { encoding: "utf8" });
+  rmSync(absentParent, { recursive: true, force: true });
   assert.equal(
     res.error,
     undefined,

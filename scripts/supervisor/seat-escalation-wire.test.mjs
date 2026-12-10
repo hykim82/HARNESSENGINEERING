@@ -42,6 +42,40 @@ function repoRoot() {
   }).trim();
 }
 const ROOT = repoRoot();
+
+// HYK-510: runWatchOnce 에 실제 저장소(ROOT)를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(join(tmpdir(), "hyk510-seat-esc-root-"));
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const preStatus = execFileSync("git", ["status", "--porcelain"], {
   cwd: ROOT,
   encoding: "utf8",
@@ -245,7 +279,7 @@ test("전이 1회: SUSPECTED_UNRESPONSIVE가 새로 열리고 run-id.json이 있
     const runIdPath = join(dirname(watchDir), "run-id.json");
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => seatUnresponsiveExec(),
@@ -294,7 +328,7 @@ test("같은 이상이 이어지는 회차: 두 번째 tick도 같은 worktree�
       return { ok: true };
     };
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => seatUnresponsiveExec(),
@@ -303,7 +337,7 @@ test("같은 이상이 이어지는 회차: 두 번째 tick도 같은 worktree�
     });
     assert.equal(sentArgvs.length, 1, "1회차: 1건");
     const result2 = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 15 * 60000,
       execFn: () => seatUnresponsiveExec(),
@@ -333,7 +367,7 @@ test("Run id 미설정: run-id.json이 없으면 NO_RUN_CONFIGURED로 보내기�
     const notifyDir = fs.mkdtempSync(join(tmpdir(), "nc-seat-esc-notify-"));
     try {
       const result = runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         now: NOW_MS,
         execFn: () => seatUnresponsiveExec(),
@@ -381,7 +415,7 @@ test("어댑터 실패(send 자체가 throw): SEND_FAILED로 사유를 남기고
     const notifyDir = fs.mkdtempSync(join(tmpdir(), "nc-seat-esc-notify2-"));
     try {
       const result = runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         now: NOW_MS,
         execFn: () => seatUnresponsiveExec(),
@@ -427,7 +461,7 @@ test("생산 execFn 모양(createOrcaExecFn): orca의 일반 오류(비0 종료 
         }),
       });
       const result = runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         now: NOW_MS,
         execFn: () => seatUnresponsiveExec(),
@@ -472,7 +506,7 @@ test("RESPONSIVE(정상)일 때는 seat_detail/seat_escalation_* 세그먼트가
   withWatchDir((watchDir) => {
     const runIdPath = join(dirname(watchDir), "run-id.json");
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => respondsiveExec(),
@@ -503,7 +537,7 @@ test("닫혔다가 다시 열림: wt1 열림(전송) -> wt1 닫힘(RESPONSIVE) -
       return { ok: true };
     };
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => seatUnresponsiveExec(),
@@ -512,7 +546,7 @@ test("닫혔다가 다시 열림: wt1 열림(전송) -> wt1 닫힘(RESPONSIVE) -
     });
     assert.equal(sentArgvs.length, 1);
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 5 * 60000,
       execFn: () => respondsiveExec(),
@@ -521,7 +555,7 @@ test("닫혔다가 다시 열림: wt1 열림(전송) -> wt1 닫힘(RESPONSIVE) -
     });
     assert.equal(sentArgvs.length, 1, "닫힌 tick은 전송하지 않는다");
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 10 * 60000,
       execFn: () => seatUnresponsiveExec(),

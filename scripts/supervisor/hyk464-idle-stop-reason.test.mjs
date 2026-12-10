@@ -19,7 +19,13 @@
 // 3. 표본 수 -- 각 test 이름에 시나리오를 명시한다, 전칭 주장 금지.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -39,6 +45,40 @@ function repoRoot() {
   }).trim();
 }
 const ROOT = repoRoot();
+
+// HYK-510: runWatchOnce 에 실제 저장소(ROOT)를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = mkdtempSync(join(tmpdir(), "hyk510-idle-stop-root-"));
+mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
 const preStatus = execFileSync("git", ["status", "--porcelain"], {
   cwd: ROOT,
   encoding: "utf8",
@@ -697,7 +737,7 @@ test("end-to-end: 감지기 stdout의 seatIdle.{worstWorktreePaths,parkedCount,p
   const watchDir = mkdtempSync(join(tmpdir(), "hyk464-idle-stop-e2e-"));
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: Date.parse("2026-08-03T18:00:00+09:00"),
       execFn: () =>

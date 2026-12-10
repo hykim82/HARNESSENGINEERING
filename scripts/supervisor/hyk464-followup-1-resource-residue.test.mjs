@@ -16,7 +16,6 @@
 //    coder.md에 별도로 적는다).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -29,12 +28,39 @@ import {
   DEFAULT_RESIDUE_SCRIPT_MARKERS,
 } from "./watch-run.mjs";
 
-function repoRoot() {
-  return execFileSync("git", ["rev-parse", "--show-toplevel"], {
-    encoding: "utf8",
-  }).trim();
-}
-const ROOT = repoRoot();
+// HYK-510: runWatchOnce 에 실제 저장소 루트를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(join(tmpdir(), "hyk510-residue-root-"));
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const NOW_MS = Date.parse("2026-09-16T20:00:00+09:00");
 
 function tmpWatchDir() {
@@ -229,7 +255,7 @@ test("HYK-464-followup-1 축C 회귀 0: resourceResidue를 opt-in으로 주지 �
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -273,7 +299,7 @@ test("opt-in: resourceResidue를 주면 실제 runWatchOnce 진입점을 통해�
       };
     };
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -313,7 +339,7 @@ test("opt-in: 잔재가 하나도 없으면 세 값 다 0/OK로 조용하다(거
     const registryPath = join(registryDir, "seat-launch-registry.jsonl");
     fs.writeFileSync(registryPath, "", "utf8");
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -345,7 +371,7 @@ test("opt-in: registryPath를 안 주면 idle-seat 축은 UNDETERMINED로 보고
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
