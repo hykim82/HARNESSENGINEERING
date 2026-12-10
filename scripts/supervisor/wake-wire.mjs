@@ -200,9 +200,35 @@ function resolveOrchHandle({ orchHandle, execFn }) {
       ok: false,
       status: WAKE_WIRE_STATUS.LIVE_HANDLE_AMBIGUOUS,
       detail: `orch seat candidates=${queried.candidates.length} (worktreePath=${MAIN_REPO_PATH}) -- fail-closed, refusing to guess`,
+      candidates: queried.candidates,
     };
   }
-  return { ok: true, handle: queried.candidates[0].handle };
+  return {
+    ok: true,
+    handle: queried.candidates[0].handle,
+    candidates: queried.candidates,
+  };
+}
+
+// HYK-320-wake-hold-reason-1: 영수증 «기록 전용» 보조 -- 아래 함수들은
+// 각성 대상 판정 · 전송 여부 · 전송 대상에 아무 영향도 주지 않고, 이미
+// 정해진 결과를 영수증 한 줄에 옮겨 적기만 한다.
+// receiptStatus 낱말 = WAKE_WIRE_STATUS 값에서 "WAKE_WIRE_" 머리를 뗀 것
+// (LIVE_HANDLE_AMBIGUOUS 등) + 전송 완료 "SENT" + --live 아님 "NOT_LIVE".
+function receiptStatusWord(status) {
+  return String(status).replace(/^WAKE_WIRE_/, "");
+}
+
+// 후보 pane key 앞 8자. pane key 는 `terminal list` 항목의 paneKey 원시
+// 필드, 없으면 `${tabId}:${leafId}`(admission-sweep-trigger-core 와 같은
+// 합성). 둘 다 없으면 null -- 후보 «수» 는 그대로 센다(추측 0).
+function candidatePaneKeyPrefix(entry) {
+  const nonEmpty = (v) => typeof v === "string" && v.length > 0;
+  if (nonEmpty(entry?.paneKey)) return entry.paneKey.slice(0, 8);
+  if (nonEmpty(entry?.tabId) && nonEmpty(entry?.leafId)) {
+    return `${entry.tabId}:${entry.leafId}`.slice(0, 8);
+  }
+  return null;
 }
 
 // §1-D: 텍스트를 놓기만 하고 끝내지 않는다 -- buildSeatLaunchTextCommand
@@ -248,6 +274,8 @@ function notLiveOutcome() {
     sent: false,
     deliveryStage: null,
     detail: null,
+    receiptStatus: "NOT_LIVE",
+    candidates: null,
   };
 }
 
@@ -258,6 +286,8 @@ function handleResolutionFailureOutcome(resolved) {
     sent: false,
     deliveryStage: null,
     detail: resolved.detail,
+    receiptStatus: receiptStatusWord(resolved.status),
+    candidates: resolved.candidates ?? null,
   };
 }
 
@@ -271,19 +301,22 @@ function handleResolutionFailureOutcome(resolved) {
 // 딱 한 곳에서 읽어 **모든** 종료 경로의 영수증에 그대로 싣는다(아래
 // runWakeOnce의 receipt 조립부) -- 특정 분기가 그 전파를 빠뜨리는
 // 사고 자체가 구조적으로 불가능해진다.
-function sendOutcomeFromResult(sendOutcome) {
+function sendOutcomeFromResult(sendOutcome, candidates = null) {
+  const status = sendOutcome.ok
+    ? WAKE_WIRE_STATUS.DECIDED
+    : sendOutcome.deliveryStage === "TEXT_ONLY"
+      ? WAKE_WIRE_STATUS.LIVE_SUBMIT_FAILED
+      : WAKE_WIRE_STATUS.LIVE_SEND_FAILED;
   return {
     exitCode: sendOutcome.ok
       ? WAKE_WIRE_EXIT.DECIDED
       : WAKE_WIRE_EXIT.OBSERVATION_OR_SEND_FAILED,
-    status: sendOutcome.ok
-      ? WAKE_WIRE_STATUS.DECIDED
-      : sendOutcome.deliveryStage === "TEXT_ONLY"
-        ? WAKE_WIRE_STATUS.LIVE_SUBMIT_FAILED
-        : WAKE_WIRE_STATUS.LIVE_SEND_FAILED,
+    status,
     sent: sendOutcome.ok === true,
     deliveryStage: sendOutcome.deliveryStage,
     detail: sendOutcome.detail,
+    receiptStatus: sendOutcome.ok ? "SENT" : receiptStatusWord(status),
+    candidates,
   };
 }
 
@@ -313,7 +346,26 @@ function sendWakeIfLive({
   if (sendOutcome.ok) {
     writeWakeState({ statePath, nowMs, writeFn, existsFn, mkdirFn });
   }
-  return sendOutcomeFromResult(sendOutcome);
+  return sendOutcomeFromResult(sendOutcome, resolved.candidates ?? null);
+}
+
+// HYK-320-wake-hold-reason-1: WAKE 로 판정된 실행의 영수증에만 «보낸 결과
+// 또는 보류 사유 낱말(status)» · ORCH 후보 수 · 후보 pane key 앞 8자를
+// 덧붙인다(WAKE 아님 = 기존 영수증 그대로 · 기존 필드 이름 · 값 무변).
+// 후보를 조회하지 않은 경로(--live 아님 · --orch-handle 명시)는 count/목록
+// 모두 null -- «0개 조회됨» 과 «조회 안 함» 을 구별한다.
+function wakeStatusReceiptFields(judged, sendOutcome) {
+  if (judged.verdict !== WAKE_VERDICT.WAKE) return {};
+  const candidates = Array.isArray(sendOutcome.candidates)
+    ? sendOutcome.candidates
+    : null;
+  return {
+    status: sendOutcome.receiptStatus,
+    candidateCount: candidates ? candidates.length : null,
+    candidatePaneKeyPrefixes: candidates
+      ? candidates.map(candidatePaneKeyPrefix)
+      : null,
+  };
 }
 
 function appendReceipt({ appendFn, existsFn, mkdirFn, wakeLogPath, receipt }) {
@@ -494,6 +546,7 @@ export function runWakeOnce(opts) {
     execMode,
     injectedSeams,
     deliveryStage: sendOutcome.deliveryStage ?? null,
+    ...wakeStatusReceiptFields(judged, sendOutcome),
   };
 
   return finalizeResult({

@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { WAKE_MESSAGE } from "./wake-wire.mjs";
+import { WAKE_MESSAGE, runWakeOnce } from "./wake-wire.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const WIRE_PATH = join(THIS_DIR, "wake-wire.mjs");
@@ -555,6 +555,390 @@ test("mutation: 쿨다운 조건만 깨면(직전 각성이 방금) HOLD_COOLDOW
     assert.equal(r.parsed.verdict, "HOLD");
     assert.equal(r.parsed.reasonCode, "HOLD_COOLDOWN");
     assert.equal(r.status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (c2) HYK-320-wake-hold-reason-1 -- WAKE 로 판정했는데 보내지 않은(또는 못
+// 보낸) 경우의 «사유» 가 영수증 한 줄에 남는다: status(보낸 결과 또는 보류
+// 사유 낱말) · candidateCount(ORCH 후보 수) · candidatePaneKeyPrefixes(후보
+// pane key 앞 8자). 기록만 -- 판정 · 전송 거동은 위 기존 칸이 그대로 잠근다.
+// ⛔시험 규율: 기대값(낱말 · 수 · 앞 8자)은 전부 이 안에 손으로 적은 값이다
+// (프로덕션 함수로 만들지 않는다) · 실제 orca 호출 0 -- 가짜 execFn 시험 seam
+// (--fake-exec-log / --fake-terminal-list-json) 또는 runWakeOnce 의 execFn
+// 주입만 쓴다.
+// ---------------------------------------------------------------------------
+const PANE_KEY_A =
+  "11112222-aaaa-4bbb-8ccc-000000000001:33334444-eeee-4fff-8000-000000000002";
+const TAB_ID_B = "55556666-aaaa-4bbb-8ccc-000000000003";
+const LEAF_ID_B = "77778888-eeee-4fff-8000-000000000004";
+const RECEIPT_KEYS_BEFORE = [
+  "atMs",
+  "verdict",
+  "reasonCode",
+  "sent",
+  "live",
+  "skippedLogLines",
+  "execMode",
+  "injectedSeams",
+  "deliveryStage",
+];
+const LIST_ARGV = ["terminal", "list", "--json"];
+
+function orchWithPaneKey(handle) {
+  return { ...fakeTerminal(handle, MAIN_REPO_PATH), paneKey: PANE_KEY_A };
+}
+
+function orchWithTabLeaf(handle) {
+  return {
+    ...fakeTerminal(handle, MAIN_REPO_PATH),
+    tabId: TAB_ID_B,
+    leafId: LEAF_ID_B,
+  };
+}
+
+// 한 경우를 자식 프로세스(CLI)로 돌리고 영수증 · 전송 호출 기록을 돌려준다.
+function runWakeCase(dirPrefix, { terminals = null, extraArgs = [] }) {
+  const dir = tmpDir(dirPrefix);
+  try {
+    const watchLog = join(dir, "watch.log");
+    const wakeLog = join(dir, "wake-log.jsonl");
+    const fakeExecLog = join(dir, "fake-exec.jsonl");
+    writeFileSync(watchLog, wouldWakeLogText(), "utf8");
+    const args = [
+      "--watch-log",
+      watchLog,
+      "--active-rounds",
+      "1",
+      "--wake-log",
+      wakeLog,
+      "--live",
+      "--fake-exec-log",
+      fakeExecLog,
+    ];
+    if (terminals) {
+      args.push("--fake-terminal-list-json", JSON.stringify(terminals));
+    }
+    const r = runWire([...args, ...extraArgs]);
+    return {
+      r,
+      receipts: readJsonl(wakeLog),
+      sends: readJsonl(fakeExecLog),
+      rawReceipt: existsSync(wakeLog) ? readFileSync(wakeLog, "utf8") : "",
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("HYK-320 영수증 사유: 후보 1개로 보냄 -> status=SENT · candidateCount=1 · 앞 8자 [55556666] · 기존 필드 값 무변 · 전송 3호출(list·텍스트·제출) (1/1)", () => {
+  const { r, receipts, sends, rawReceipt } = runWakeCase("hyk320-sent-", {
+    terminals: [orchWithTabLeaf("term_orch_only")],
+  });
+  assert.equal(r.status, 0);
+  assert.equal(receipts.length, 1);
+  const rec = receipts[0];
+  assert.equal(rec.status, "SENT");
+  assert.equal(rec.candidateCount, 1);
+  assert.deepEqual(rec.candidatePaneKeyPrefixes, ["55556666"]);
+  // 거동 같음: 기존 필드 이름 · 값은 예전 그대로이고, 키 목록은 «추가만» 이다.
+  assert.equal(rec.verdict, "WAKE");
+  assert.equal(rec.reasonCode, "WAKE_SUSTAINED_UNCONSUMED");
+  assert.equal(rec.sent, true);
+  assert.equal(rec.live, true);
+  assert.equal(rec.skippedLogLines, 0);
+  assert.equal(rec.execMode, "fake");
+  assert.deepEqual(rec.injectedSeams, [
+    "fake-exec-log",
+    "fake-terminal-list-json",
+  ]);
+  assert.equal(rec.deliveryStage, "SENT");
+  assert.deepEqual(Object.keys(rec), [
+    ...RECEIPT_KEYS_BEFORE,
+    "status",
+    "candidateCount",
+    "candidatePaneKeyPrefixes",
+  ]);
+  // 마스킹: 영수증 줄에는 pane key 앞 8자만 있고 전체 pane key(tab:leaf)도
+  // tabId 전체도 handle 도 없다.
+  assert.ok(!rawReceipt.includes(TAB_ID_B));
+  assert.ok(!rawReceipt.includes(LEAF_ID_B));
+  assert.ok(!rawReceipt.includes("term_orch_only"));
+  // 거동 같음: 전송 호출 목록 원문(조회 -> 텍스트 -> 제출) 그대로.
+  assert.deepEqual(
+    sends.map((s) => s.argv),
+    [
+      LIST_ARGV,
+      [
+        "terminal",
+        "send",
+        "--terminal",
+        "term_orch_only",
+        "--text",
+        WAKE_MESSAGE,
+        "--json",
+      ],
+      ["terminal", "send", "--terminal", "term_orch_only", "--enter", "--json"],
+    ],
+  );
+});
+
+test("HYK-320 영수증 사유: 후보 0개 -> status=LIVE_HANDLE_AMBIGUOUS · candidateCount=0 · 앞 8자 [] · 조회 1건만 나가고 전송 0 (1/1)", () => {
+  const { r, receipts, sends } = runWakeCase("hyk320-cand0-", {
+    terminals: [],
+  });
+  assert.equal(r.status, 2);
+  assert.equal(r.parsed.sent, false);
+  const rec = receipts[0];
+  assert.equal(rec.verdict, "WAKE");
+  assert.equal(rec.sent, false);
+  assert.equal(rec.status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(rec.candidateCount, 0);
+  assert.deepEqual(rec.candidatePaneKeyPrefixes, []);
+  // 거동 같음(보류 경우에도 보내지 않는다): list 한 건 외에 아무 호출도 없다.
+  assert.deepEqual(
+    sends.map((s) => s.argv),
+    [LIST_ARGV],
+  );
+});
+
+test("HYK-320 영수증 사유: 후보 2개(paneKey 필드형 + tabId/leafId형) -> status=LIVE_HANDLE_AMBIGUOUS · candidateCount=2 · 앞 8자 [11112222, 55556666] · 전송 0 (1/1)", () => {
+  const { r, receipts, sends, rawReceipt } = runWakeCase("hyk320-cand2-", {
+    terminals: [orchWithPaneKey("term_orch_a"), orchWithTabLeaf("term_orch_b")],
+  });
+  assert.equal(r.status, 2);
+  assert.equal(r.parsed.status, "WAKE_WIRE_LIVE_HANDLE_AMBIGUOUS");
+  const rec = receipts[0];
+  assert.equal(rec.status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(rec.candidateCount, 2);
+  assert.deepEqual(rec.candidatePaneKeyPrefixes, ["11112222", "55556666"]);
+  for (const p of rec.candidatePaneKeyPrefixes) assert.equal(p.length, 8);
+  // 마스킹: 전체 pane key · handle 은 영수증 줄에 없다.
+  assert.ok(!rawReceipt.includes(PANE_KEY_A));
+  assert.ok(!rawReceipt.includes("33334444"));
+  assert.ok(!rawReceipt.includes("term_orch_a"));
+  assert.ok(!rawReceipt.includes("term_orch_b"));
+  assert.deepEqual(
+    sends.map((s) => s.argv),
+    [LIST_ARGV],
+  );
+});
+
+test("HYK-320 영수증 사유: pane key 를 알 수 없는 후보도 수에는 센다 -> candidateCount=2 · 앞 8자 [11112222, null] (1/1)", () => {
+  const { receipts, sends } = runWakeCase("hyk320-cand2-nokey-", {
+    terminals: [
+      orchWithPaneKey("term_orch_a"),
+      fakeTerminal("term_orch_nokey", MAIN_REPO_PATH),
+    ],
+  });
+  const rec = receipts[0];
+  assert.equal(rec.status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(rec.candidateCount, 2);
+  assert.deepEqual(rec.candidatePaneKeyPrefixes, ["11112222", null]);
+  assert.equal(sends.length, 1);
+});
+
+test("HYK-320 영수증 사유: 텍스트만 가고 제출 실패 -> status=LIVE_SUBMIT_FAILED · 텍스트 실패 -> status=LIVE_SEND_FAILED (둘 다 candidateCount=1) (2/2)", () => {
+  const submitFail = runWakeCase("hyk320-submitfail-", {
+    terminals: [orchWithTabLeaf("term_orch_only")],
+    extraArgs: ["--fake-exec-fail-submit"],
+  });
+  assert.equal(submitFail.r.status, 2);
+  assert.equal(submitFail.receipts[0].status, "LIVE_SUBMIT_FAILED");
+  assert.equal(submitFail.receipts[0].deliveryStage, "TEXT_ONLY");
+  assert.equal(submitFail.receipts[0].sent, false);
+  assert.equal(submitFail.receipts[0].candidateCount, 1);
+  assert.deepEqual(submitFail.receipts[0].candidatePaneKeyPrefixes, [
+    "55556666",
+  ]);
+  assert.equal(submitFail.sends.length, 3); // list + 텍스트 + 제출 시도(예전과 같다)
+
+  const sendFail = runWakeCase("hyk320-sendfail-", {
+    terminals: [orchWithTabLeaf("term_orch_only")],
+    extraArgs: ["--fake-exec-fail"],
+  });
+  assert.equal(sendFail.r.status, 2);
+  assert.equal(sendFail.receipts[0].status, "LIVE_SEND_FAILED");
+  assert.equal(sendFail.receipts[0].deliveryStage, null);
+  assert.equal(sendFail.receipts[0].sent, false);
+  assert.equal(sendFail.receipts[0].candidateCount, 1);
+  assert.deepEqual(sendFail.receipts[0].candidatePaneKeyPrefixes, ["55556666"]);
+  assert.equal(sendFail.sends.length, 2); // list + 텍스트 시도(제출은 안 나간다)
+});
+
+test("HYK-320 영수증 사유: 후보 조회 실패(execFn 예외 · ok:false 응답) -> status=LIVE_HANDLE_QUERY_FAILED · candidateCount=null · 목록 null · 전송 0 (2/2)", () => {
+  const dir = tmpDir("hyk320-queryfail-");
+  try {
+    const watchLogPath = join(dir, "watch.log");
+    writeFileSync(watchLogPath, wouldWakeLogText(), "utf8");
+    const cases = [
+      {
+        label: "throws",
+        execFn: (argv) => {
+          calls.push(argv);
+          throw new Error("fake-list-boom");
+        },
+      },
+      {
+        label: "not-ok",
+        execFn: (argv) => {
+          calls.push(argv);
+          return { ok: false, reason: "fake-list-not-ok" };
+        },
+      },
+    ];
+    let calls = [];
+    for (const c of cases) {
+      calls = [];
+      const wakeLogPath = join(dir, `wake-${c.label}.jsonl`);
+      const res = runWakeOnce({
+        watchLogPath,
+        wakeLogPath,
+        activeRoundCount: 1,
+        live: true,
+        execMode: "fake",
+        injectedSeams: [],
+        execFn: c.execFn,
+      });
+      assert.equal(res.exitCode, 2, c.label);
+      assert.equal(res.status, "WAKE_WIRE_LIVE_HANDLE_QUERY_FAILED", c.label);
+      const rec = readJsonl(wakeLogPath)[0];
+      assert.equal(rec.verdict, "WAKE", c.label);
+      assert.equal(rec.sent, false, c.label);
+      assert.equal(rec.status, "LIVE_HANDLE_QUERY_FAILED", c.label);
+      assert.equal(rec.candidateCount, null, c.label);
+      assert.equal(rec.candidatePaneKeyPrefixes, null, c.label);
+      // 거동 같음: 조회 1건 외에 전송 시도 0.
+      assert.deepEqual(calls, [LIST_ARGV], c.label);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-320 영수증 사유: --orch-handle 명시(조회 안 함) -> status=SENT · candidateCount=null · 목록 null · 전송은 텍스트·제출 두 호출뿐 (1/1)", () => {
+  const { r, receipts, sends } = runWakeCase("hyk320-explicit-", {
+    extraArgs: ["--orch-handle", "term_fake_orch"],
+  });
+  assert.equal(r.status, 0);
+  const rec = receipts[0];
+  assert.equal(rec.status, "SENT");
+  assert.equal(rec.candidateCount, null);
+  assert.equal(rec.candidatePaneKeyPrefixes, null);
+  assert.deepEqual(
+    sends.map((s) => s.argv),
+    [
+      [
+        "terminal",
+        "send",
+        "--terminal",
+        "term_fake_orch",
+        "--text",
+        WAKE_MESSAGE,
+        "--json",
+      ],
+      ["terminal", "send", "--terminal", "term_fake_orch", "--enter", "--json"],
+    ],
+  );
+});
+
+test("HYK-320 영수증 사유: WAKE 인데 --live 아님 -> status=NOT_LIVE · candidateCount=null · 목록 null · exit 3 (1/1)", () => {
+  const dir = tmpDir("hyk320-notlive-");
+  try {
+    const watchLog = join(dir, "watch.log");
+    const wakeLog = join(dir, "wake-log.jsonl");
+    writeFileSync(watchLog, wouldWakeLogText(), "utf8");
+    const r = runWire([
+      "--watch-log",
+      watchLog,
+      "--active-rounds",
+      "1",
+      "--wake-log",
+      wakeLog,
+    ]);
+    assert.equal(r.status, 3);
+    const rec = readJsonl(wakeLog)[0];
+    assert.equal(rec.verdict, "WAKE");
+    assert.equal(rec.sent, false);
+    assert.equal(rec.status, "NOT_LIVE");
+    assert.equal(rec.candidateCount, null);
+    assert.equal(rec.candidatePaneKeyPrefixes, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-320 영수증 사유: 각성 판정이 아니면(HOLD) 영수증은 예전 그대로 -- 새 필드 0 · 키 목록 무변 (1/1)", () => {
+  const dir = tmpDir("hyk320-nonwake-");
+  try {
+    const watchLog = join(dir, "watch.log");
+    const wakeLog = join(dir, "wake-log.jsonl");
+    writeFileSync(
+      watchLog,
+      [
+        buildLogLine(16, "SUSPECTED_UNCONSUMED"),
+        buildLogLine(1, "CONSUMED"),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const r = runWire([
+      "--watch-log",
+      watchLog,
+      "--active-rounds",
+      "1",
+      "--wake-log",
+      wakeLog,
+    ]);
+    assert.equal(r.parsed.verdict, "HOLD");
+    const rec = readJsonl(wakeLog)[0];
+    assert.deepEqual(Object.keys(rec), RECEIPT_KEYS_BEFORE);
+    assert.equal(rec.status, undefined);
+    assert.equal(rec.candidateCount, undefined);
+    assert.equal(rec.candidatePaneKeyPrefixes, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-320 거동 무변: 후보 2개 보류 시 종료 코드 · 표준출력 한 줄이 예전과 같다(exit 2 · sent=false · 전송 호출 0) (1/1)", () => {
+  const dir = tmpDir("hyk320-stdout-");
+  try {
+    const watchLog = join(dir, "watch.log");
+    writeFileSync(watchLog, wouldWakeLogText(), "utf8");
+    const fakeExecLog = join(dir, "fake-exec.jsonl");
+    // --json 없이 직접 띄운다 -- 사람이 읽는 표준출력 한 줄을 그대로 본다.
+    const r = spawnSync(
+      "node",
+      [
+        WIRE_PATH,
+        "--watch-log",
+        watchLog,
+        "--active-rounds",
+        "1",
+        "--wake-log",
+        join(dir, "wake-log.jsonl"),
+        "--live",
+        "--fake-exec-log",
+        fakeExecLog,
+        "--fake-terminal-list-json",
+        JSON.stringify([
+          orchWithPaneKey("term_orch_a"),
+          orchWithTabLeaf("term_orch_b"),
+        ]),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(r.status, 2);
+    assert.equal(
+      r.stdout.trim(),
+      "wake-wire: verdict=WAKE reason=WAKE_SUSTAINED_UNCONSUMED sent=false exit=2",
+    );
+    assert.deepEqual(
+      readJsonl(fakeExecLog).map((s) => s.argv),
+      [LIST_ARGV],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
