@@ -25,7 +25,25 @@ import {
   withLedgerLock,
   readLedgerUnlocked,
 } from "./admission-ledger-store.mjs";
-import { readConcurrencyCap } from "./concurrency-cap-adapter.mjs";
+import {
+  readConcurrencyCap,
+  readCapPolicy,
+  resolveEffectiveCap,
+  readOverrideFile,
+  defaultRefExists,
+  formatCapSourceLine,
+  buildCapOverrideRecord,
+  formatCapOverrideNotice,
+  CAP_OVERRIDE_STATUS,
+} from "./concurrency-cap-adapter.mjs";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 
 const EXIT = Object.freeze({
   OK: 0,
@@ -89,6 +107,112 @@ function printStateUnavailable(reasonCode, detail) {
   if (detail) console.error(`CAP_STATE_UNAVAILABLE detail: ${detail}`);
 }
 
+// ---------------------------------------------------------------------------
+// HYK-474 조각 A (책임자 판정 2222 §2) -- 상한 덮어쓰기. 선택 플래그
+// `--cap-override-path <file>` (+ `--inbox-dir <dir>`)가 «있을 때만» 아래가
+// 돈다 -- 플래그가 없으면 출력은 예전과 바이트가 같다. 판정은 전부 어댑터
+// 순수 함수(resolveEffectiveCap)가 하고 이 층은 읽기 · 찍기 · 기록만 한다.
+//
+// 플래그가 있으면 `CAP_SOURCE …` 한 줄을 CAP_ADMITTED/CAP_BLOCKED «앞에»
+// 찍는다. 덮어쓰기 파일이 «있을 때만» 받는함 통지 1장(`--inbox-dir`) +
+// 감시 jsonl 1줄(<덮어쓰기 파일 폴더>/watch/cap-override-decisions.jsonl)을
+// 남기고, 같은 sha + 같은 상태면 다시 쓰지 않는다. 기록 실패는 배달을 막지
+// 않는다(stderr 한 줄만 -- 받는함이 막혀도 jsonl 은 쓰지 않아 다음 회차에
+// 통지가 다시 시도된다).
+//
+// 정직 한계: 덮어쓰기 파일 · 받는함 · jsonl 은 전부 ORCH 가 쓸 수 있다 --
+// 위조 방지가 아니다. 무한 연장이 가능하고 보이는 것은 통지(연장마다 sha 가
+// 바뀌어 새 통지 1장)뿐이다. ORCH 가 손댈 수 없는 앵커는 저장소 값 파일의
+// 두 키(override_ceiling · override_max_hours)뿐이다.
+// ---------------------------------------------------------------------------
+const CAP_DECISIONS_JSONL = "cap-override-decisions.jsonl";
+
+function sha8Of(text) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 8);
+}
+
+// 감시 jsonl 마지막 줄의 «sha|상태» -- 없거나 못 읽거나 깨졌으면 null(직전
+// 없음 → 새 통지).
+function lastRecordedKey(jsonlPath) {
+  try {
+    const lines = readFileSync(jsonlPath, "utf8")
+      .split("\n")
+      .filter((l) => l.trim());
+    const last = JSON.parse(lines[lines.length - 1]);
+    return `${last.sha}|${last.status}`;
+  } catch {
+    return null;
+  }
+}
+
+function writeInboxNotice(inboxDir, record) {
+  mkdirSync(inboxDir, { recursive: true });
+  const stamp = record.at.replace(/[:.]/g, "-");
+  writeFileSync(
+    join(inboxDir, `cap-override-${stamp}-${record.status}-${record.sha}.md`),
+    formatCapOverrideNotice(record),
+    "utf8",
+  );
+}
+
+function recordCapOverride({ resolved, sha8, at, overridePath, inboxDir }) {
+  if (resolved.status === CAP_OVERRIDE_STATUS.ABSENT) return;
+  const jsonl = join(dirname(overridePath), "watch", CAP_DECISIONS_JSONL);
+  if (lastRecordedKey(jsonl) === `${sha8}|${resolved.status}`) return;
+  const record = buildCapOverrideRecord(resolved, { at, sha8 });
+  try {
+    if (inboxDir) writeInboxNotice(inboxDir, record);
+    mkdirSync(dirname(jsonl), { recursive: true });
+    appendFileSync(jsonl, JSON.stringify(record) + "\n", "utf8");
+  } catch (err) {
+    console.error(
+      `CAP_SOURCE notice failed: ${err && err.message ? err.message : err}`,
+    );
+  }
+}
+
+// Returns `{ok:true, cap}` or `{ok:false, reasonCode, detail}` -- 저장소 값
+// 파일을 못 읽으면 기존과 같은 CAP_VALUE_* 실패(fail-closed 그대로).
+function resolveOverriddenCap(capPath, overridePath, inboxDir) {
+  const policy = readCapPolicy({ capPath });
+  if (!policy.ok) {
+    return {
+      ok: false,
+      reasonCode: `CAP_VALUE_${policy.reason}`,
+      detail: policy.detail,
+    };
+  }
+  const overrideText = readOverrideFile(overridePath);
+  const at = nowIso();
+  const resolved = resolveEffectiveCap({
+    repo: {
+      cap: policy.cap,
+      ceiling: policy.ceiling,
+      maxHours: policy.maxHours,
+    },
+    overrideText,
+    now: at,
+    refExists: defaultRefExists,
+  });
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      reasonCode: `CAP_OVERRIDE_${resolved.reason}`,
+      detail: resolved.detail,
+    };
+  }
+  const sha8 = overrideText === null ? null : sha8Of(overrideText);
+  console.log(formatCapSourceLine(resolved, sha8));
+  if (
+    resolved.status !== CAP_OVERRIDE_STATUS.APPLIED &&
+    resolved.status !== CAP_OVERRIDE_STATUS.ABSENT
+  ) {
+    console.error(`CAP_SOURCE detail: ${resolved.detail}`);
+  }
+  recordCapOverride({ resolved, sha8, at, overridePath, inboxDir });
+  return { ok: true, cap: resolved.applied };
+}
+
 // admit -- the ONE call on 관제실's critical path (before `orca
 // orchestration dispatch`). A read-missing ledger is STATE_UNAVAILABLE, not
 // an implicit "cap=0 in flight" -- an uninitialized epoch must be cut over
@@ -99,8 +223,10 @@ function printStateUnavailable(reasonCode, detail) {
 // schema check (HYK-193 S-5: "값의 출처가 한용이어야 한다", never a
 // code-side default like 2) instead of re-deriving cap-reading logic here.
 // Returns `{ok:true, cap}` or `{ok:false, reasonCode, detail}`.
-function resolveAdmitCap({ cap, capPath }) {
+function resolveAdmitCap({ cap, capPath, overridePath, inboxDir }) {
   if (!capPath) return { ok: true, cap: Number(cap) };
+  if (overridePath)
+    return resolveOverriddenCap(capPath, overridePath, inboxDir);
   const capRead = readConcurrencyCap({ capPath });
   if (!capRead.ok) {
     return {
@@ -183,10 +309,18 @@ function cmdAdmit(args) {
     "cap-path": capPath,
     role,
     "seat-key": seatKey,
+    "cap-override-path": overridePath,
+    "inbox-dir": inboxDir,
   } = args;
   if (!ledgerPath || !lockPath || (!cap && !capPath)) {
     console.error(
       "usage: admit --ledger <path> --lock <path> --reservation-id <id> (--cap <n> | --cap-path <concurrency-cap.json>) [--role <r>] [--seat-key <k>]",
+    );
+    return EXIT.USAGE;
+  }
+  if (overridePath && !capPath) {
+    console.error(
+      "admit: --cap-override-path requires --cap-path (the override is judged against the repo value file's override_ceiling / override_max_hours)",
     );
     return EXIT.USAGE;
   }
@@ -195,7 +329,7 @@ function cmdAdmit(args) {
     console.error(`admit: ${labelCheck.reason}`);
     return EXIT.USAGE;
   }
-  const capResolved = resolveAdmitCap({ cap, capPath });
+  const capResolved = resolveAdmitCap({ cap, capPath, overridePath, inboxDir });
   if (!capResolved.ok) {
     printStateUnavailable(capResolved.reasonCode, capResolved.detail);
     return EXIT.STATE_UNAVAILABLE;

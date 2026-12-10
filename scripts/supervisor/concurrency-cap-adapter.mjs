@@ -38,7 +38,7 @@
 //   폴백하지 않는다 -- 그 폴백이 곧 되살아난 코드 상수다(한용 14:47
 //   확정, coder-task.md §2).
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 export const CONCURRENCY_CAP_REASON = Object.freeze({
   INVALID_ARGUMENTS: "INVALID_ARGUMENTS",
@@ -137,4 +137,425 @@ export function readConcurrencyCap(args) {
   }
 
   return { ok: true, cap: parsed.global_hard_cap, capPath };
+}
+
+// ===========================================================================
+// HYK-474 조각 A (책임자 판정 2222 §2) -- 상한 «덮어쓰기» 판정(순수 함수).
+//
+// 설계: 덮어쓰기는 저장소 밖 관제실 파일 1개(`concurrency-cap-override.json`)
+// 에 두고, 이 어댑터는 그 파일 «내용»을 받아 지금 적용할 상한을 판정만
+// 한다(I/O 0 -- 파일 읽기·존재 확인은 호출자가 주입: `overrideText` ·
+// `refExists`). 저장소가 한용 병합으로 고정하는 앵커는 `concurrency-cap.json`
+// 의 두 키뿐이다: `override_ceiling`(상한의 상한) · `override_max_hours`
+// (만료 상한). 이 판정은 거기서 한 걸음도 더 넓히지 않는다.
+//
+// 규칙(전부 «하나라도 어기면 저장소 값 + 사유 상태»):
+// - 기록 필수: reason · reason_ref · written_at · expires_at ·
+//   written_by.role · extension_count 하나라도 비면 UNRECORDED.
+// - «올리는»(값 > 저장소 값) 덮어쓰기는 reason_ref 가 `보내는함`(책임자
+//   판정) 폴더 아래여야 한다. «내리는» 것은 reason_ref 가 실존하기만 하면
+//   된다(ORCH 단독). 위반은 UNRECORDED.
+// - 상한의 상한 초과는 «깎아 쓰지 않는다»(clamp 0) -- 파일 전체를 무시하고
+//   ABOVE_CEILING. 깎아 쓰면 기록되지 않은 값이 조용히 적용되기 때문이다.
+// - 만료(지금 >= expires_at)는 EXPIRED. 창(expires - written)이 0 이하이거나
+//   override_max_hours 를 넘으면 WINDOW_INVALID. written_at 이 지금보다 5분
+//   넘게 미래면 FUTURE_DATED.
+// - 저장소 정책 키가 없거나 형식이 틀리면 POLICY_UNSET(코드 기본값 0 · S-5).
+// - 깨진 JSON · 스키마 불일치 · 값 형식 오류는 MALFORMED -- ⛔throw 하지
+//   않고 저장소 값으로 돌아간다(배달을 막지 않는다. 막는 것은 저장소 값을
+//   못 읽을 때의 기존 fail-closed 뿐).
+//
+// 정직 한계: 덮어쓰기 파일 · reason_ref 가 가리키는 문서 · 받는함 통지는
+// 전부 ORCH 가 쓸 수 있다 -- 위조 방지가 아니다. 이 판정이 ORCH 가 손댈 수
+// 없는 앵커는 저장소 두 키뿐이며, 최악은 «상한의 상한 이하 값을
+// max_hours 동안, 다시 쓰면 무한 연장»이다. 연장마다 sha 가 바뀌어 새
+// 통지가 남는다는 것이 «보이게 하는» 수단의 전부다.
+// ===========================================================================
+
+export const CAP_OVERRIDE_SCHEMA_VERSION = "concurrency-cap-override/v1";
+
+export const CAP_OVERRIDE_STATUS = Object.freeze({
+  APPLIED: "APPLIED",
+  ABSENT: "ABSENT",
+  EXPIRED: "EXPIRED",
+  UNRECORDED: "UNRECORDED",
+  ABOVE_CEILING: "ABOVE_CEILING",
+  MALFORMED: "MALFORMED",
+  POLICY_UNSET: "POLICY_UNSET",
+  WINDOW_INVALID: "WINDOW_INVALID",
+  FUTURE_DATED: "FUTURE_DATED",
+});
+
+// time-authority.mjs MAX_FUTURE_SKEW_MS 와 같은 값(5분). 새 import 를 만들지
+// 않기 위해 값만 옮겼다 -- 두 값이 어긋나면 이 파일 시험이 5분 경계로 잡는다.
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const MS_PER_HOUR = 60 * 60 * 1000;
+const KST_OFFSET = "+09:00";
+const KST_STAMP = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) KST$/;
+const OUTBOX_SEGMENT = "보내는함";
+const REASON_MAX_CHARS = 200;
+
+// "YYYY-MM-DD HH:MM:SS KST" -> epoch ms | null (+09:00 으로 명시 파싱 -- TZ 무관)
+function parseKstStamp(value) {
+  if (typeof value !== "string") return null;
+  const m = KST_STAMP.exec(value);
+  if (!m) return null;
+  const ms = Date.parse(`${m[1]}T${m[2]}${KST_OFFSET}`);
+  if (Number.isNaN(ms)) return null;
+  // V8 은 2026-02-31 같은 «없는 날»을 다음 달로 굴려 받아 준다 -- KST 로 다시
+  // 써 본 값이 글자 그대로 같을 때만 실재하는 시각이다.
+  const kstRoundTrip = new Date(ms + 9 * MS_PER_HOUR).toISOString();
+  return kstRoundTrip.slice(0, 19) === `${m[1]}T${m[2]}` ? ms : null;
+}
+
+function toEpochMs(now) {
+  if (typeof now === "number" && Number.isFinite(now)) return now;
+  if (now instanceof Date) return now.getTime();
+  if (typeof now === "string") {
+    const ms = Date.parse(now);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
+// «올리는» 덮어쓰기의 근거 경로가 `보내는함` 폴더 «아래»인가 -- 마지막 칸
+// (파일 이름)은 세지 않는다(파일 이름에 낱말만 넣어서는 통과 못 한다).
+function isUnderOutbox(refPath) {
+  const segments = refPath.replace(/\\/g, "/").split("/");
+  return segments.slice(0, -1).includes(OUTBOX_SEGMENT);
+}
+
+function isRecordedString(v) {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+// readCapPolicy({capPath, readFn}) -> readConcurrencyCap 와 같은 실패 객체 |
+//   {ok:true, cap, capPath, ceiling, maxHours}
+//
+// 파일을 «한 번만» 읽는다(값과 정책 키가 같은 읽기에서 나온다). 기존
+// readConcurrencyCap 은 그대로 부르고, 그 안으로 가는 readFn 만 감싼다.
+export function readCapPolicy(args) {
+  let rawSeen;
+  let callArgs = args;
+  if (
+    isPlainObject(args) &&
+    (args.readFn === undefined || typeof args.readFn === "function")
+  ) {
+    const inner = args.readFn === undefined ? readFileSync : args.readFn;
+    callArgs = {
+      ...args,
+      readFn: (p, enc) => {
+        rawSeen = inner(p, enc);
+        return rawSeen;
+      },
+    };
+  }
+  const base = readConcurrencyCap(callArgs);
+  if (!base.ok) return base;
+  const parsed = JSON.parse(rawSeen);
+  const ceiling = isNonNegativeInteger(parsed.override_ceiling)
+    ? parsed.override_ceiling
+    : null;
+  const hours = parsed.override_max_hours;
+  const maxHours =
+    typeof hours === "number" && Number.isFinite(hours) && hours > 0
+      ? hours
+      : null;
+  return { ...base, ceiling, maxHours };
+}
+
+function blankView(repo) {
+  return {
+    applied: repo.cap,
+    source: "repo",
+    repo: repo.cap,
+    ceiling: isNonNegativeInteger(repo.ceiling) ? repo.ceiling : null,
+    maxHours:
+      typeof repo.maxHours === "number" &&
+      Number.isFinite(repo.maxHours) &&
+      repo.maxHours > 0
+        ? repo.maxHours
+        : null,
+    status: CAP_OVERRIDE_STATUS.ABSENT,
+    detail: "",
+    overrideValue: null,
+    expires: null,
+    extensionCount: null,
+    reason: null,
+    reasonRef: null,
+  };
+}
+
+function verdict(status, detail) {
+  return { status, detail };
+}
+
+// 문서에서 «보여 줄 수 있는» 값만 view 에 옮긴다(거절된 파일이라도 연장
+// 횟수 · 만료 · 근거가 사람 눈에 남도록).
+function captureView(view, doc) {
+  if (isNonNegativeInteger(doc.global_hard_cap)) {
+    view.overrideValue = doc.global_hard_cap;
+  }
+  if (isNonNegativeInteger(doc.extension_count)) {
+    view.extensionCount = doc.extension_count;
+  }
+  if (parseKstStamp(doc.expires_at) !== null) view.expires = doc.expires_at;
+  if (isRecordedString(doc.reason)) {
+    view.reason = doc.reason
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, REASON_MAX_CHARS);
+  }
+  if (isRecordedString(doc.reason_ref)) view.reasonRef = doc.reason_ref;
+}
+
+function checkShape(doc) {
+  if (doc.schema_version !== CAP_OVERRIDE_SCHEMA_VERSION) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.MALFORMED,
+      `schema_version must equal ${JSON.stringify(CAP_OVERRIDE_SCHEMA_VERSION)}`,
+    );
+  }
+  if (!isNonNegativeInteger(doc.global_hard_cap)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.MALFORMED,
+      "global_hard_cap must be a non-negative integer",
+    );
+  }
+  return null;
+}
+
+function checkRecorded(doc) {
+  const missing = ["reason", "reason_ref", "written_at", "expires_at"].filter(
+    (k) => !isRecordedString(doc[k]),
+  );
+  if (
+    !isPlainObject(doc.written_by) ||
+    !isRecordedString(doc.written_by.role)
+  ) {
+    missing.push("written_by.role");
+  }
+  if (!isNonNegativeInteger(doc.extension_count)) {
+    missing.push("extension_count");
+  }
+  if (missing.length === 0) return null;
+  return verdict(
+    CAP_OVERRIDE_STATUS.UNRECORDED,
+    `required record field(s) missing/empty: ${missing.join(", ")}`,
+  );
+}
+
+function checkWindow(doc, repo, nowMs) {
+  const written = parseKstStamp(doc.written_at);
+  const expires = parseKstStamp(doc.expires_at);
+  if (written === null || expires === null) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.MALFORMED,
+      'written_at / expires_at must look like "YYYY-MM-DD HH:MM:SS KST"',
+    );
+  }
+  const windowMs = expires - written;
+  if (windowMs <= 0 || windowMs > repo.maxHours * MS_PER_HOUR) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.WINDOW_INVALID,
+      `expires_at - written_at must be > 0 and <= override_max_hours (${repo.maxHours}h)`,
+    );
+  }
+  if (written - nowMs > MAX_FUTURE_SKEW_MS) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.FUTURE_DATED,
+      "written_at is more than 5 minutes in the future",
+    );
+  }
+  return null;
+}
+
+function refIsPresent(refExists, refPath) {
+  try {
+    return typeof refExists === "function" && refExists(refPath) === true;
+  } catch {
+    return false;
+  }
+}
+
+function checkReason(doc, repo, refExists) {
+  if (!refIsPresent(refExists, doc.reason_ref)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.UNRECORDED,
+      "reason_ref does not point at an existing file",
+    );
+  }
+  if (doc.global_hard_cap > repo.cap && !isUnderOutbox(doc.reason_ref)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.UNRECORDED,
+      `raising the cap requires reason_ref under a ${OUTBOX_SEGMENT} folder (owner ruling)`,
+    );
+  }
+  return null;
+}
+
+function checkTimeAndCeiling(doc, ceiling, nowMs) {
+  if (nowMs >= parseKstStamp(doc.expires_at)) {
+    return verdict(CAP_OVERRIDE_STATUS.EXPIRED, "expires_at has passed");
+  }
+  if (doc.global_hard_cap > ceiling) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.ABOVE_CEILING,
+      `global_hard_cap ${doc.global_hard_cap} exceeds override_ceiling ${ceiling} (ignored, not clamped)`,
+    );
+  }
+  return null;
+}
+
+function parseOverrideDoc(overrideText) {
+  try {
+    const doc = JSON.parse(overrideText);
+    if (!isPlainObject(doc)) {
+      return { ok: false, detail: "override file top level must be an object" };
+    }
+    return { ok: true, doc };
+  } catch (err) {
+    return {
+      ok: false,
+      detail: err && err.message ? err.message : String(err),
+    };
+  }
+}
+
+function judgeOverrideDoc(doc, repo, nowMs, refExists) {
+  return (
+    checkShape(doc) ??
+    checkRecorded(doc) ??
+    checkWindow(doc, repo, nowMs) ??
+    checkReason(doc, repo, refExists) ??
+    checkTimeAndCeiling(doc, repo.ceiling, nowMs) ??
+    verdict(CAP_OVERRIDE_STATUS.APPLIED, "")
+  );
+}
+
+// resolveEffectiveCap({repo:{cap, ceiling, maxHours}, overrideText, now,
+//   refExists}) -> {ok:false, reason, detail} |
+//   {ok:true, applied, source:"override"|"repo", repo, ceiling, maxHours,
+//    status, detail, overrideValue, expires, extensionCount, reason,
+//    reasonRef}
+//
+// overrideText: 덮어쓰기 파일 내용(문자열) · 파일이 없으면 null/undefined.
+// now: 고정 시각 주입(ISO 문자열 · Date · epoch ms) -- 이 함수는 시계를 읽지
+// 않는다. refExists: reason_ref 실존 판정 함수(주입).
+export function resolveEffectiveCap(args) {
+  if (
+    !isPlainObject(args) ||
+    !isPlainObject(args.repo) ||
+    !isNonNegativeInteger(args.repo.cap)
+  ) {
+    return {
+      ok: false,
+      reason: CONCURRENCY_CAP_REASON.INVALID_ARGUMENTS,
+      detail:
+        "resolveEffectiveCap needs {repo:{cap}, overrideText, now, refExists}",
+    };
+  }
+  const { repo, overrideText, now, refExists } = args;
+  const nowMs = toEpochMs(now);
+  if (nowMs === null) {
+    return {
+      ok: false,
+      reason: CONCURRENCY_CAP_REASON.INVALID_ARGUMENTS,
+      detail: "now must be an ISO string, Date or epoch ms",
+    };
+  }
+  const view = blankView(repo);
+  if (overrideText === undefined || overrideText === null) {
+    return { ok: true, ...view };
+  }
+  if (view.ceiling === null || view.maxHours === null) {
+    view.status = CAP_OVERRIDE_STATUS.POLICY_UNSET;
+    view.detail =
+      "repo concurrency-cap.json lacks a valid override_ceiling / override_max_hours";
+    return { ok: true, ...view };
+  }
+  const parsed = parseOverrideDoc(overrideText);
+  if (!parsed.ok) {
+    view.status = CAP_OVERRIDE_STATUS.MALFORMED;
+    view.detail = parsed.detail;
+    return { ok: true, ...view };
+  }
+  captureView(view, parsed.doc);
+  const policy = {
+    cap: view.repo,
+    ceiling: view.ceiling,
+    maxHours: view.maxHours,
+  };
+  const judged = judgeOverrideDoc(parsed.doc, policy, nowMs, refExists);
+  view.status = judged.status;
+  view.detail = judged.detail;
+  if (judged.status === CAP_OVERRIDE_STATUS.APPLIED) {
+    view.applied = parsed.doc.global_hard_cap;
+    view.source = "override";
+  }
+  return { ok: true, ...view };
+}
+
+// 덮어쓰기 파일 «내용» 읽기(호출자용 얇은 껍데기 -- 판정은 위 순수 함수가
+// 한다). 파일이 없으면 null(ABSENT) · 그 밖의 읽기 실패는 빈 문자열(= 판정에서
+// MALFORMED 로 저장소 값으로 돌아간다 -- 못 읽는 파일이 «없는 파일»처럼
+// 조용히 보이지 않게 한다).
+export function readOverrideFile(overridePath, readFn) {
+  try {
+    return (readFn ?? readFileSync)(overridePath, "utf8");
+  } catch (err) {
+    return err && err.code === "ENOENT" ? null : "";
+  }
+}
+
+// reason_ref 는 «절대 경로의 실존 파일»이어야 한다(상대 경로는 실행 위치에
+// 따라 답이 달라지므로 받지 않는다). 드라이브 문자 · 루트 · UNC 모양만 본다.
+const ABSOLUTE_PATH_SHAPE = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
+export function defaultRefExists(refPath) {
+  return (
+    typeof refPath === "string" &&
+    ABSOLUTE_PATH_SHAPE.test(refPath) &&
+    existsSync(refPath)
+  );
+}
+
+// formatCapSourceLine(resolved, sha8) -> 한 줄(admission-cli 가 플래그가 있을
+// 때만 먼저 찍는다). sha8 = 덮어쓰기 파일 내용 sha256 앞 8자(파일 없음 = null).
+export function formatCapSourceLine(resolved, sha8) {
+  const r = resolved;
+  return (
+    `CAP_SOURCE source=${r.source} applied=${r.applied} repo=${r.repo}` +
+    ` ceiling=${r.ceiling ?? "unset"} override=${r.status}` +
+    ` expires=${r.expires ?? "-"} ext=${r.extensionCount ?? "-"}` +
+    ` sha=${sha8 ?? "-"}`
+  );
+}
+
+// 받는함 통지 한 줄 + 감시 jsonl 한 줄이 같은 기록에서 나온다.
+export function buildCapOverrideRecord(resolved, { at, sha8 }) {
+  return {
+    at,
+    sha: sha8,
+    status: resolved.status,
+    source: resolved.source,
+    applied: resolved.applied,
+    repo: resolved.repo,
+    ceiling: resolved.ceiling,
+    value: resolved.overrideValue,
+    ext: resolved.extensionCount,
+    expires: resolved.expires,
+    reason: resolved.reason,
+    reason_ref: resolved.reasonRef,
+  };
+}
+
+export function formatCapOverrideNotice(record) {
+  return (
+    `- [${record.at}] CAP_OVERRIDE ${record.status} source=${record.source}` +
+    ` applied=${record.applied} repo=${record.repo} value=${record.value ?? "-"}` +
+    ` ceiling=${record.ceiling ?? "unset"} expires=${record.expires ?? "-"}` +
+    ` ext=${record.ext ?? "-"} sha=${record.sha ?? "-"}` +
+    ` reason=${JSON.stringify(record.reason ?? "-")}` +
+    ` reason_ref=${record.reason_ref ?? "-"}\n`
+  );
 }

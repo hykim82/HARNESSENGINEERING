@@ -6,7 +6,11 @@ import {
   writeFileSync,
   utimesSync,
   readFileSync,
+  mkdirSync,
+  readdirSync,
+  existsSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1173,5 +1177,431 @@ test("sweep + recover CLI round trip (reboot simulation: no live seats, past gra
     assert.match(readmit.stdout, /CAP_ADMITTED/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// HYK-474 조각 A (판정 2222 §2) -- admit 의 선택 플래그 `--cap-override-path`
+// · `--inbox-dir`. 플래그가 «없으면» 출력이 예전과 바이트가 같고, 플래그가
+// 있을 때만 `CAP_SOURCE …` 한 줄이 «먼저» 찍힌다.
+//
+// 기대 줄은 전부 이 시험 안의 리터럴이다(sha 만 이 시험이 따로 계산한다).
+// 이 CLI 는 실제 시계를 읽으므로(`nowIso()`) 덮어쓰기 파일의 시각은 시험이
+// 실행 시점의 실제 시계에서 계산해 심는다(고정 날짜 0).
+//
+// 정직 한계: 이 시험은 저장소 CLI 의 판정·기록까지만 본다. 배달기가 이 플래그를
+// 실제로 넘기는지(조각 B)는 보지 않는다. 덮어쓰기 파일 · 받는함 통지는 ORCH
+// 가 쓸 수 있는 파일이라 위조 방지가 아니다.
+// ===========================================================================
+function kstStampOf(ms) {
+  return new Date(ms + 9 * 3600 * 1000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ")
+    .concat(" KST");
+}
+
+function writeCapPolicyFile(capPath, ceiling) {
+  writeFileSync(
+    capPath,
+    JSON.stringify({
+      schema_version: "concurrency-cap/v1",
+      global_hard_cap: 2,
+      override_ceiling: ceiling,
+      override_max_hours: 12,
+    }),
+  );
+}
+
+// 합성 관제실: 값 파일 · 장부 · 덮어쓰기 파일 자리 · 받는함 · 보내는함 근거.
+function overrideRoom() {
+  const dir = mkdtempSync(join(tmpdir(), "admission-cap-override-"));
+  const room = join(dir, "room");
+  const outbox = join(dir, "통역", "보내는함");
+  mkdirSync(room, { recursive: true });
+  mkdirSync(outbox, { recursive: true });
+  const ref = join(outbox, "ruling.md");
+  writeFileSync(ref, "판정\n");
+  const capPath = join(dir, "concurrency-cap.json");
+  writeCapPolicyFile(capPath, 3);
+  const r = {
+    dir,
+    ref,
+    capPath,
+    ledger: join(dir, "ledger.json"),
+    lock: join(dir, "ledger.lock"),
+    overridePath: join(room, "override.json"),
+    inboxDir: join(dir, "inbox"),
+    jsonl: join(room, "watch", "cap-override-decisions.jsonl"),
+  };
+  const quiet = captureConsole();
+  try {
+    runAdmissionCli([
+      "init-cutover",
+      "--ledger",
+      r.ledger,
+      "--lock",
+      r.lock,
+      "--live-seats",
+      "[]",
+    ]);
+  } finally {
+    quiet.restore();
+  }
+  return r;
+}
+
+// 덮어쓰기 파일을 쓴다 -- 시각은 실행 시점 실제 시계 기준(written = -1h,
+// expires = +5h 가 기본). 반환 = {text, expires}
+function writeOverrideFile(room, patch = {}) {
+  const nowMs = Date.now();
+  const expires = kstStampOf(nowMs + 5 * 3600 * 1000);
+  const text = JSON.stringify({
+    schema_version: "concurrency-cap-override/v1",
+    global_hard_cap: 3,
+    reason: "병렬 레인 하나 더",
+    reason_ref: room.ref,
+    written_at: kstStampOf(nowMs - 3600 * 1000),
+    expires_at: expires,
+    written_by: { role: "ORCH", label: "ORCH-158", seat: "pane:key" },
+    extension_count: 1,
+    ...patch,
+  });
+  writeFileSync(room.overridePath, text);
+  return { text, expires };
+}
+
+function sha8Of(text) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 8);
+}
+
+function admitWith(room, id, extra) {
+  const c = captureConsole();
+  let exit;
+  try {
+    exit = runAdmissionCli([
+      "admit",
+      "--ledger",
+      room.ledger,
+      "--lock",
+      room.lock,
+      "--reservation-id",
+      id,
+      "--cap-path",
+      room.capPath,
+      ...extra,
+    ]);
+  } finally {
+    c.restore();
+  }
+  return { exit, lines: c.lines };
+}
+
+const overrideFlags = (room) => [
+  "--cap-override-path",
+  room.overridePath,
+  "--inbox-dir",
+  room.inboxDir,
+];
+
+test("HYK-474 admit: WITHOUT the new flags the output is the old bytes exactly (one line, no CAP_SOURCE), even with --inbox-dir alone", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room);
+    const plain = admitWith(room, "r1", []);
+    assert.equal(plain.exit, 0);
+    assert.deepEqual(plain.lines, [
+      "CAP_ADMITTED reservation=r1 active_before=0 cap=2",
+    ]);
+    const inboxOnly = admitWith(room, "r2", ["--inbox-dir", room.inboxDir]);
+    assert.equal(inboxOnly.exit, 0);
+    assert.deepEqual(inboxOnly.lines, [
+      "CAP_ADMITTED reservation=r2 active_before=1 cap=2",
+    ]);
+    assert.equal(
+      existsSync(room.inboxDir),
+      false,
+      "--inbox-dir alone must write nothing",
+    );
+    const blocked = admitWith(room, "r3", []);
+    assert.equal(blocked.exit, 3);
+    assert.deepEqual(blocked.lines, ["CAP_BLOCKED active=2 cap=2"]);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: valid raise -> CAP_SOURCE line FIRST, then CAP_ADMITTED cap=3; a 4th admit is BLOCKED at cap=3 (no clamp past ceiling)", () => {
+  const room = overrideRoom();
+  try {
+    const { text, expires } = writeOverrideFile(room);
+    const first = admitWith(room, "r1", overrideFlags(room));
+    assert.equal(first.exit, 0);
+    assert.deepEqual(first.lines, [
+      `CAP_SOURCE source=override applied=3 repo=2 ceiling=3 override=APPLIED expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_ADMITTED reservation=r1 active_before=0 cap=3",
+    ]);
+    assert.equal(admitWith(room, "r2", overrideFlags(room)).exit, 0);
+    assert.equal(admitWith(room, "r3", overrideFlags(room)).exit, 0);
+    const blocked = admitWith(room, "r4", overrideFlags(room));
+    assert.equal(blocked.exit, 3);
+    assert.equal(blocked.lines[1], "CAP_BLOCKED active=3 cap=3");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: no override file + flags -> CAP_SOURCE ... override=ABSENT, cap stays 2, NOTHING is written (no inbox, no jsonl)", () => {
+  const room = overrideRoom();
+  try {
+    const r = admitWith(room, "r1", overrideFlags(room));
+    assert.equal(r.exit, 0);
+    assert.deepEqual(r.lines, [
+      "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=ABSENT expires=- ext=- sha=-",
+      "CAP_ADMITTED reservation=r1 active_before=0 cap=2",
+    ]);
+    assert.equal(existsSync(room.inboxDir), false);
+    assert.equal(existsSync(room.jsonl), false);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+const REJECTED_ADMITS = [
+  [
+    "EXPIRED",
+    () => ({
+      written_at: kstStampOf(Date.now() - 7 * 3600 * 1000),
+      expires_at: kstStampOf(Date.now() - 3600 * 1000),
+    }),
+  ],
+  ["ABOVE_CEILING", () => ({ global_hard_cap: 4 })],
+  ["UNRECORDED", () => ({ reason_ref: "" })],
+  [
+    "WINDOW_INVALID",
+    () => ({
+      expires_at: kstStampOf(Date.now() + 13 * 3600 * 1000),
+    }),
+  ],
+];
+for (const [status, makePatch] of REJECTED_ADMITS) {
+  test(`HYK-474 admit: ${status} override -> repo cap 2 still applies (3rd admit blocked), CAP_SOURCE says override=${status}, one notice written (denominator: ${REJECTED_ADMITS.length})`, () => {
+    const room = overrideRoom();
+    try {
+      writeOverrideFile(room, makePatch());
+      const first = admitWith(room, "r1", overrideFlags(room));
+      assert.equal(first.exit, 0);
+      assert.ok(
+        first.lines[0].startsWith(
+          "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=" +
+            status +
+            " ",
+        ),
+        first.lines[0],
+      );
+      assert.ok(
+        first.lines.includes(
+          "CAP_ADMITTED reservation=r1 active_before=0 cap=2",
+        ),
+      );
+      assert.equal(admitWith(room, "r2", overrideFlags(room)).exit, 0);
+      const blocked = admitWith(room, "r3", overrideFlags(room));
+      assert.equal(blocked.exit, 3);
+      assert.ok(blocked.lines.includes("CAP_BLOCKED active=2 cap=2"));
+      assert.equal(
+        readdirSync(room.inboxDir).length,
+        1,
+        "same sha + same status -> one notice only",
+      );
+    } finally {
+      rmSync(room.dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("HYK-474 admit: malformed override JSON -> repo cap 2, override=MALFORMED, admission is NOT blocked (exit 0, not 4)", () => {
+  const room = overrideRoom();
+  try {
+    writeFileSync(room.overridePath, "{ not json");
+    const r = admitWith(room, "r1", overrideFlags(room));
+    assert.equal(r.exit, 0);
+    assert.ok(
+      r.lines[0].startsWith(
+        "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=MALFORMED ",
+      ),
+      r.lines[0],
+    );
+    assert.ok(
+      r.lines.includes("CAP_ADMITTED reservation=r1 active_before=0 cap=2"),
+    );
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: repo cap file unreadable + flags -> the old CAP_STATE_UNAVAILABLE line, exit 4, NO CAP_SOURCE line (fail-closed unchanged)", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room);
+    const plain = admitWith(room, "r1", []);
+    rmSync(room.capPath);
+    const missing = admitWith(room, "r2", []);
+    const flagged = admitWith(room, "r2", overrideFlags(room));
+    assert.equal(plain.exit, 0);
+    assert.equal(missing.exit, 4);
+    assert.equal(flagged.exit, 4);
+    assert.deepEqual(flagged.lines, missing.lines);
+    assert.ok(
+      missing.lines[0].startsWith(
+        "CAP_STATE_UNAVAILABLE reason=CAP_VALUE_FILE_UNREADABLE",
+      ),
+    );
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: --cap-override-path with a hand-typed --cap (no --cap-path) is a usage error, exit 2 (no repo policy keys to judge against)", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room);
+    const c = captureConsole();
+    let exit;
+    try {
+      exit = runAdmissionCli([
+        "admit",
+        "--ledger",
+        room.ledger,
+        "--lock",
+        room.lock,
+        "--reservation-id",
+        "r1",
+        "--cap",
+        "2",
+        "--cap-override-path",
+        room.overridePath,
+      ]);
+    } finally {
+      c.restore();
+    }
+    assert.equal(exit, 2);
+    assert.ok(
+      c.lines.some((l) =>
+        l.includes("--cap-override-path requires --cap-path"),
+      ),
+      c.lines.join("|"),
+    );
+    assert.ok(!c.lines.some((l) => l.startsWith("CAP_ADMITTED")));
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: notice = one inbox file + one jsonl line, carrying value · reason · expiry · ext as a number; jsonl sits in <override dir>/watch/", () => {
+  const room = overrideRoom();
+  try {
+    const { text, expires } = writeOverrideFile(room, { extension_count: 4 });
+    admitWith(room, "r1", overrideFlags(room));
+    const files = readdirSync(room.inboxDir);
+    assert.equal(files.length, 1);
+    assert.ok(
+      /^cap-override-.*-APPLIED-[0-9a-f]{8}\.md$/.test(files[0]),
+      files[0],
+    );
+    const notice = readFileSync(join(room.inboxDir, files[0]), "utf8");
+    assert.ok(
+      notice.includes(
+        "CAP_OVERRIDE APPLIED source=override applied=3 repo=2 value=3 ceiling=3",
+      ),
+      notice,
+    );
+    assert.ok(
+      notice.includes(` expires=${expires} ext=4 sha=${sha8Of(text)} `),
+      notice,
+    );
+    assert.ok(notice.includes('reason="병렬 레인 하나 더"'), notice);
+    assert.ok(notice.includes(`reason_ref=${room.ref}`), notice);
+    const rows = readFileSync(room.jsonl, "utf8").trim().split("\n");
+    assert.equal(rows.length, 1);
+    const row = JSON.parse(rows[0]);
+    assert.equal(row.status, "APPLIED");
+    assert.equal(row.sha, sha8Of(text));
+    assert.equal(row.ext, 4);
+    assert.equal(row.value, 3);
+    assert.equal(row.applied, 3);
+    assert.equal(row.reason_ref, room.ref);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: without --inbox-dir the jsonl line is still written, no inbox is created", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room);
+    admitWith(room, "r1", ["--cap-override-path", room.overridePath]);
+    assert.equal(existsSync(room.inboxDir), false);
+    assert.equal(readFileSync(room.jsonl, "utf8").trim().split("\n").length, 1);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: one notice per NEW state -- same sha+status twice = 1; an extension (new sha) = 2nd; same sha but status flips (policy ceiling lowered) = 3rd", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room, { extension_count: 1 });
+    admitWith(room, "r1", overrideFlags(room));
+    admitWith(room, "r2", overrideFlags(room));
+    assert.equal(
+      readdirSync(room.inboxDir).length,
+      1,
+      "same sha + same status -> still 1",
+    );
+    writeOverrideFile(room, { extension_count: 2 });
+    admitWith(room, "r3", overrideFlags(room));
+    assert.equal(
+      readdirSync(room.inboxDir).length,
+      2,
+      "extension changes sha -> new notice",
+    );
+    writeCapPolicyFile(room.capPath, 2);
+    const flipped = admitWith(room, "r4", overrideFlags(room));
+    assert.ok(
+      flipped.lines[0].includes("override=ABOVE_CEILING"),
+      flipped.lines[0],
+    );
+    assert.equal(
+      readdirSync(room.inboxDir).length,
+      3,
+      "same file, new status -> new notice",
+    );
+    const exts = readFileSync(room.jsonl, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l).ext);
+    assert.deepEqual(exts, [1, 2, 2]);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 admit: an unwritable inbox never blocks the admission (exit 0), and the jsonl is NOT written so the notice is retried next time", () => {
+  const room = overrideRoom();
+  try {
+    writeOverrideFile(room);
+    writeFileSync(room.inboxDir, "i am a file, not a folder");
+    const r = admitWith(room, "r1", overrideFlags(room));
+    assert.equal(r.exit, 0);
+    assert.ok(
+      r.lines.includes("CAP_ADMITTED reservation=r1 active_before=0 cap=3"),
+    );
+    assert.equal(existsSync(room.jsonl), false);
+    assert.ok(
+      r.lines.some((l) => l.startsWith("CAP_SOURCE notice failed")),
+      r.lines.join("|"),
+    );
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
   }
 });

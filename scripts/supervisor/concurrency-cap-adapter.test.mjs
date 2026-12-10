@@ -13,12 +13,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import {
   readConcurrencyCap,
   CONCURRENCY_CAP_REASON,
   CONCURRENCY_CAP_SCHEMA_VERSION,
+  readCapPolicy,
+  resolveEffectiveCap,
+  formatCapSourceLine,
+  buildCapOverrideRecord,
+  formatCapOverrideNotice,
+  CAP_OVERRIDE_SCHEMA_VERSION,
 } from "./concurrency-cap-adapter.mjs";
 
 function withTempCapFile(content, fn) {
@@ -267,4 +274,466 @@ test("readConcurrencyCap never throws across every fixture above (adversarial sw
   for (const attempt of attempts) {
     assert.doesNotThrow(attempt);
   }
+});
+
+// ===========================================================================
+// HYK-474 조각 A (판정 2222 §2) -- resolveEffectiveCap 순수 판정 시험.
+//
+// 기대값(applied · 상태 낱말 · 출력 줄)은 전부 이 시험 안에 손으로 적은
+// 리터럴이다(⛔프로덕션 함수로 기대값을 만들지 않는다). 시각은 고정 문자열
+// `now` 로 주입하고 실제 시계는 읽지 않는다. 저장소 정책 값(상한 2 · 상한의
+// 상한 3 · 만료 상한 12h)도 이 시험의 상수다.
+//
+// 정직 한계: 이 시험은 «판정 함수»를 본다 -- 배달기가 실제로 이 판정을
+// 부르는지(조각 B)와 관제실 덮어쓰기 파일이 누가 쓰는지는 보지 않는다.
+// 덮어쓰기 파일은 ORCH 가 쓸 수 있으므로 위조 방지가 아니다.
+// ===========================================================================
+const REPO_POLICY = { cap: 2, ceiling: 3, maxHours: 12 };
+const FIXED_NOW = "2026-12-10T14:00:00.000Z"; // = 2026-12-10 23:00:00 KST
+const OUTBOX_REF = "D:\\문서관리\\통역\\보내는함\\2026-12-10-2222-판정.md";
+const INBOX_REF = "D:\\문서관리\\통역\\받는함\\2026-12-10-2138-상신.md";
+const KNOWN_REFS = new Set([OUTBOX_REF, INBOX_REF]);
+const refExistsStub = (p) => KNOWN_REFS.has(p);
+
+function overrideText(patch = {}) {
+  return JSON.stringify({
+    schema_version: CAP_OVERRIDE_SCHEMA_VERSION,
+    global_hard_cap: 3,
+    reason: "병렬 레인 하나 더",
+    reason_ref: OUTBOX_REF,
+    written_at: "2026-12-10 22:00:00 KST",
+    expires_at: "2026-12-11 04:00:00 KST",
+    written_by: { role: "ORCH", label: "ORCH-158", seat: "pane:key" },
+    extension_count: 1,
+    ...patch,
+  });
+}
+
+function resolveWith(text, over = {}) {
+  return resolveEffectiveCap({
+    repo: REPO_POLICY,
+    overrideText: text,
+    now: FIXED_NOW,
+    refExists: refExistsStub,
+    ...over,
+  });
+}
+
+test("HYK-474 resolve: no override file (null / undefined) -> repo value, ABSENT, ext '-'", () => {
+  for (const absent of [null, undefined]) {
+    const r = resolveWith(absent);
+    assert.equal(r.ok, true);
+    assert.equal(r.applied, 2);
+    assert.equal(r.source, "repo");
+    assert.equal(r.status, "ABSENT");
+    assert.equal(r.extensionCount, null);
+  }
+});
+
+test("HYK-474 resolve: recorded + unexpired + raising with an outbox (보내는함) reason_ref -> APPLIED applied=3", () => {
+  const r = resolveWith(overrideText());
+  assert.equal(r.ok, true);
+  assert.equal(r.applied, 3);
+  assert.equal(r.source, "override");
+  assert.equal(r.status, "APPLIED");
+  assert.equal(r.repo, 2);
+  assert.equal(r.ceiling, 3);
+  assert.equal(r.extensionCount, 1);
+  assert.equal(r.expires, "2026-12-11 04:00:00 KST");
+  assert.equal(r.reasonRef, OUTBOX_REF);
+  assert.equal(r.reason, "병렬 레인 하나 더");
+});
+
+test("HYK-474 resolve: same raise but reason_ref is an inbox (받는함) file -> UNRECORDED, repo value", () => {
+  const r = resolveWith(overrideText({ reason_ref: INBOX_REF }));
+  assert.equal(r.applied, 2);
+  assert.equal(r.source, "repo");
+  assert.equal(r.status, "UNRECORDED");
+});
+
+test("HYK-474 resolve: the word 보내는함 only in the FILE NAME does not make a raise valid (folder segment required)", () => {
+  const sneaky = "D:\\문서관리\\통역\\받는함\\보내는함.md";
+  const r = resolveWith(overrideText({ reason_ref: sneaky }), {
+    refExists: (p) => p === sneaky,
+  });
+  assert.equal(r.applied, 2);
+  assert.equal(r.status, "UNRECORDED");
+});
+
+test("HYK-474 resolve: forward-slash outbox path is recognised too (platform-independent segment check)", () => {
+  const ref = "/data/통역/보내는함/판정.md";
+  const r = resolveWith(overrideText({ reason_ref: ref }), {
+    refExists: (p) => p === ref,
+  });
+  assert.equal(r.applied, 3);
+  assert.equal(r.status, "APPLIED");
+});
+
+test("HYK-474 resolve: LOWERING (value < repo) with an inbox reason_ref is valid -> APPLIED applied=1 (ORCH alone)", () => {
+  const r = resolveWith(
+    overrideText({ global_hard_cap: 1, reason_ref: INBOX_REF }),
+  );
+  assert.equal(r.applied, 1);
+  assert.equal(r.source, "override");
+  assert.equal(r.status, "APPLIED");
+});
+
+test("HYK-474 resolve: value equal to repo value is not a raise -> APPLIED with an inbox reason_ref", () => {
+  const r = resolveWith(
+    overrideText({ global_hard_cap: 2, reason_ref: INBOX_REF }),
+  );
+  assert.equal(r.applied, 2);
+  assert.equal(r.source, "override");
+  assert.equal(r.status, "APPLIED");
+});
+
+test("HYK-474 resolve: expired (now >= expires_at) -> EXPIRED, repo value; one millisecond earlier it is still APPLIED", () => {
+  const at = "2026-12-10T19:00:00.000Z"; // = 2026-12-11 04:00:00 KST = expires_at
+  const expired = resolveWith(overrideText(), { now: at });
+  assert.equal(expired.applied, 2);
+  assert.equal(expired.source, "repo");
+  assert.equal(expired.status, "EXPIRED");
+  assert.equal(expired.extensionCount, 1);
+  const before = resolveWith(overrideText(), {
+    now: "2026-12-10T18:59:59.999Z",
+  });
+  assert.equal(before.applied, 3);
+  assert.equal(before.status, "APPLIED");
+});
+
+test("HYK-474 resolve: window longer than override_max_hours -> WINDOW_INVALID; exactly 12h is fine, 12h+1s is not", () => {
+  const exact = resolveWith(
+    overrideText({ expires_at: "2026-12-11 10:00:00 KST" }),
+  );
+  assert.equal(exact.status, "APPLIED");
+  const over = resolveWith(
+    overrideText({ expires_at: "2026-12-11 10:00:01 KST" }),
+  );
+  assert.equal(over.applied, 2);
+  assert.equal(over.status, "WINDOW_INVALID");
+});
+
+test("HYK-474 resolve: expires_at not after written_at -> WINDOW_INVALID", () => {
+  for (const expires of [
+    "2026-12-10 22:00:00 KST",
+    "2026-12-10 21:00:00 KST",
+  ]) {
+    const r = resolveWith(overrideText({ expires_at: expires }));
+    assert.equal(r.applied, 2);
+    assert.equal(r.status, "WINDOW_INVALID");
+  }
+});
+
+test("HYK-474 resolve: written_at more than 5 minutes in the future -> FUTURE_DATED; exactly 5 minutes is accepted", () => {
+  const edge = resolveWith(
+    overrideText({ written_at: "2026-12-10 23:05:00 KST" }),
+  );
+  assert.equal(edge.status, "APPLIED");
+  const future = resolveWith(
+    overrideText({ written_at: "2026-12-10 23:05:01 KST" }),
+  );
+  assert.equal(future.applied, 2);
+  assert.equal(future.status, "FUTURE_DATED");
+});
+
+const RECORD_FIELDS = [
+  ["reason", { reason: "" }],
+  ["reason missing", { reason: undefined }],
+  ["reason_ref empty", { reason_ref: "" }],
+  ["reason_ref missing", { reason_ref: undefined }],
+  ["written_at empty", { written_at: "" }],
+  ["expires_at missing", { expires_at: undefined }],
+  ["written_by.role empty", { written_by: { role: "" } }],
+  ["written_by missing", { written_by: undefined }],
+  ["extension_count missing", { extension_count: undefined }],
+  ["extension_count negative", { extension_count: -1 }],
+  ["extension_count not an integer", { extension_count: 1.5 }],
+];
+for (const [label, patch] of RECORD_FIELDS) {
+  test(`HYK-474 resolve: record field blank (${label}) -> UNRECORDED, repo value (denominator: ${RECORD_FIELDS.length})`, () => {
+    const r = resolveWith(overrideText(patch));
+    assert.equal(r.applied, 2);
+    assert.equal(r.source, "repo");
+    assert.equal(r.status, "UNRECORDED");
+  });
+}
+
+test("HYK-474 resolve: reason_ref points at a file that does not exist -> UNRECORDED", () => {
+  const r = resolveWith(overrideText(), { refExists: () => false });
+  assert.equal(r.applied, 2);
+  assert.equal(r.status, "UNRECORDED");
+});
+
+test("HYK-474 resolve: refExists missing or throwing -> UNRECORDED, never a throw", () => {
+  for (const refExists of [
+    undefined,
+    "no",
+    () => {
+      throw new Error("boom");
+    },
+  ]) {
+    let r;
+    assert.doesNotThrow(() => {
+      r = resolveWith(overrideText(), { refExists });
+    });
+    assert.equal(r.applied, 2);
+    assert.equal(r.status, "UNRECORDED");
+  }
+});
+
+test("HYK-474 resolve: above override_ceiling -> ABOVE_CEILING, repo value, NOT clamped (applied is 2, never 3)", () => {
+  const r = resolveWith(overrideText({ global_hard_cap: 4 }));
+  assert.equal(r.applied, 2);
+  assert.equal(r.source, "repo");
+  assert.equal(r.status, "ABOVE_CEILING");
+  assert.equal(r.overrideValue, 4);
+  assert.notEqual(
+    r.applied,
+    3,
+    "clamping to the ceiling would silently apply an unrecorded value",
+  );
+});
+
+test("HYK-474 resolve: the ceiling itself (3) is allowed, ceiling+1 is not", () => {
+  assert.equal(resolveWith(overrideText({ global_hard_cap: 3 })).applied, 3);
+  assert.equal(resolveWith(overrideText({ global_hard_cap: 4 })).applied, 2);
+});
+
+const POLICY_GAPS = [
+  ["ceiling missing", { cap: 2, maxHours: 12 }],
+  ["max_hours missing", { cap: 2, ceiling: 3 }],
+  ["ceiling not an integer", { cap: 2, ceiling: "3", maxHours: 12 }],
+  ["ceiling negative", { cap: 2, ceiling: -1, maxHours: 12 }],
+  ["max_hours zero", { cap: 2, ceiling: 3, maxHours: 0 }],
+  ["max_hours NaN", { cap: 2, ceiling: 3, maxHours: Number.NaN }],
+];
+for (const [label, repo] of POLICY_GAPS) {
+  test(`HYK-474 resolve: repo policy key problem (${label}) -> POLICY_UNSET, repo value (denominator: ${POLICY_GAPS.length})`, () => {
+    const r = resolveWith(overrideText(), { repo });
+    assert.equal(r.applied, 2);
+    assert.equal(r.source, "repo");
+    assert.equal(r.status, "POLICY_UNSET");
+  });
+}
+
+const MALFORMED_TEXTS = [
+  ["not json", "{ this is not json"],
+  ["empty string", ""],
+  ["top level array", "[]"],
+  ["top level null", "null"],
+  [
+    "wrong schema_version",
+    overrideText({ schema_version: "concurrency-cap-override/v0" }),
+  ],
+  ["value is a string", overrideText({ global_hard_cap: "3" })],
+  ["value is negative", overrideText({ global_hard_cap: -1 })],
+  ["value is not an integer", overrideText({ global_hard_cap: 2.5 })],
+  [
+    "written_at wrong shape",
+    overrideText({ written_at: "2026-12-10 22:00 KST" }),
+  ],
+  [
+    "expires_at wrong zone",
+    overrideText({ expires_at: "2026-12-11 04:00:00 UTC" }),
+  ],
+  [
+    "expires_at impossible date",
+    overrideText({ expires_at: "2026-02-31 04:00:00 KST" }),
+  ],
+];
+for (const [label, text] of MALFORMED_TEXTS) {
+  test(`HYK-474 resolve: malformed override (${label}) -> MALFORMED, falls back to the repo value, no throw (denominator: ${MALFORMED_TEXTS.length})`, () => {
+    let r;
+    assert.doesNotThrow(() => {
+      r = resolveWith(text);
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.applied, 2);
+    assert.equal(r.source, "repo");
+    assert.equal(r.status, "MALFORMED");
+  });
+}
+
+test("HYK-474 resolve: bad arguments -> ok:false INVALID_ARGUMENTS (never a number), no throw", () => {
+  const bad = [
+    null,
+    {},
+    { repo: { cap: -1 } },
+    { repo: { cap: "2" }, now: FIXED_NOW },
+    { repo: REPO_POLICY, now: "not a time" },
+    { repo: REPO_POLICY },
+  ];
+  for (const args of bad) {
+    let r;
+    assert.doesNotThrow(() => {
+      r = resolveEffectiveCap(args);
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.reason, CONCURRENCY_CAP_REASON.INVALID_ARGUMENTS);
+    assert.equal(r.applied, undefined);
+  }
+});
+
+test("HYK-474 resolve: result does not depend on the real clock -- the same text flips only when the injected now moves", () => {
+  const text = overrideText();
+  assert.equal(
+    resolveWith(text, { now: "2026-12-10T14:00:00.000Z" }).status,
+    "APPLIED",
+  );
+  assert.equal(
+    resolveWith(text, { now: new Date("2026-12-10T14:00:00.000Z") }).status,
+    "APPLIED",
+  );
+  assert.equal(
+    resolveWith(text, { now: Date.parse("2026-12-10T14:00:00.000Z") }).status,
+    "APPLIED",
+  );
+  assert.equal(
+    resolveWith(text, { now: "2027-01-01T00:00:00.000Z" }).status,
+    "EXPIRED",
+  );
+});
+
+test("HYK-474 CAP_SOURCE line: exact text for APPLIED / ABSENT / EXPIRED / ABOVE_CEILING (ext count is a number in the line)", () => {
+  assert.equal(
+    formatCapSourceLine(
+      resolveWith(overrideText({ extension_count: 2 })),
+      "ab12cd34",
+    ),
+    "CAP_SOURCE source=override applied=3 repo=2 ceiling=3 override=APPLIED expires=2026-12-11 04:00:00 KST ext=2 sha=ab12cd34",
+  );
+  assert.equal(
+    formatCapSourceLine(resolveWith(null), null),
+    "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=ABSENT expires=- ext=- sha=-",
+  );
+  assert.equal(
+    formatCapSourceLine(
+      resolveWith(overrideText(), { now: "2026-12-10T19:00:00.000Z" }),
+      "ab12cd34",
+    ),
+    "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=EXPIRED expires=2026-12-11 04:00:00 KST ext=1 sha=ab12cd34",
+  );
+  assert.equal(
+    formatCapSourceLine(
+      resolveWith(overrideText({ global_hard_cap: 4, extension_count: 0 })),
+      "00000000",
+    ),
+    "CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=ABOVE_CEILING expires=2026-12-11 04:00:00 KST ext=0 sha=00000000",
+  );
+  assert.equal(
+    formatCapSourceLine(
+      resolveEffectiveCap({
+        repo: { cap: 2 },
+        overrideText: "{}",
+        now: FIXED_NOW,
+      }),
+      "11111111",
+    ),
+    "CAP_SOURCE source=repo applied=2 repo=2 ceiling=unset override=POLICY_UNSET expires=- ext=- sha=11111111",
+  );
+});
+
+test("HYK-474 notice: record + notice text carry value · reason · expiry · ext as numbers", () => {
+  const record = buildCapOverrideRecord(
+    resolveWith(overrideText({ extension_count: 3 })),
+    {
+      at: "2026-12-10T14:00:00.000Z",
+      sha8: "ab12cd34",
+    },
+  );
+  assert.deepEqual(record, {
+    at: "2026-12-10T14:00:00.000Z",
+    sha: "ab12cd34",
+    status: "APPLIED",
+    source: "override",
+    applied: 3,
+    repo: 2,
+    ceiling: 3,
+    value: 3,
+    ext: 3,
+    expires: "2026-12-11 04:00:00 KST",
+    reason: "병렬 레인 하나 더",
+    reason_ref: OUTBOX_REF,
+  });
+  assert.equal(
+    formatCapOverrideNotice(record),
+    `- [2026-12-10T14:00:00.000Z] CAP_OVERRIDE APPLIED source=override applied=3 repo=2 value=3 ceiling=3 expires=2026-12-11 04:00:00 KST ext=3 sha=ab12cd34 reason="병렬 레인 하나 더" reason_ref=${OUTBOX_REF}\n`,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// readCapPolicy -- 저장소 값 파일의 두 정책 키(override_ceiling ·
+// override_max_hours). readConcurrencyCap 은 건드리지 않는다.
+// ---------------------------------------------------------------------------
+test("HYK-474 readCapPolicy: committed concurrency-cap.json carries override_ceiling=3 and override_max_hours=12 (owner ruling 2222)", () => {
+  const real = join(
+    dirname(fileURLToPath(import.meta.url)),
+    "concurrency-cap.json",
+  );
+  const r = readCapPolicy({ capPath: real });
+  assert.equal(r.ok, true);
+  assert.equal(r.ceiling, 3);
+  assert.equal(r.maxHours, 12);
+});
+
+test("HYK-474 readCapPolicy: reads the file ONCE and returns the same cap readConcurrencyCap returns; missing keys -> null", () => {
+  let reads = 0;
+  const body = JSON.stringify({
+    schema_version: CONCURRENCY_CAP_SCHEMA_VERSION,
+    global_hard_cap: 2,
+  });
+  const readFn = () => {
+    reads += 1;
+    return body;
+  };
+  const r = readCapPolicy({ capPath: "/x", readFn });
+  assert.equal(reads, 1);
+  assert.deepEqual(r, {
+    ok: true,
+    cap: 2,
+    capPath: "/x",
+    ceiling: null,
+    maxHours: null,
+  });
+  const plain = readConcurrencyCap({ capPath: "/x", readFn });
+  assert.deepEqual(plain, { ok: true, cap: 2, capPath: "/x" });
+});
+
+test("HYK-474 readCapPolicy: failures are exactly readConcurrencyCap's failures (fail-closed unchanged)", () => {
+  withTempCapFile("{ not json", (capPath) => {
+    assert.deepEqual(
+      readCapPolicy({ capPath }),
+      readConcurrencyCap({ capPath }),
+    );
+  });
+  withTempCapFile(undefined, (capPath) => {
+    assert.deepEqual(
+      readCapPolicy({ capPath }),
+      readConcurrencyCap({ capPath }),
+    );
+  });
+  for (const bad of [null, undefined, {}, { capPath: "/x", readFn: "no" }]) {
+    assert.deepEqual(readCapPolicy(bad), readConcurrencyCap(bad));
+  }
+});
+
+test("HYK-474 readCapPolicy: extra policy keys do not change readConcurrencyCap's result (byte contract of the old reader)", () => {
+  withTempCapFile(
+    JSON.stringify({
+      schema_version: CONCURRENCY_CAP_SCHEMA_VERSION,
+      global_hard_cap: 2,
+      override_ceiling: 3,
+      override_max_hours: 12,
+    }),
+    (capPath) => {
+      assert.deepEqual(readConcurrencyCap({ capPath }), {
+        ok: true,
+        cap: 2,
+        capPath,
+      });
+      const p = readCapPolicy({ capPath });
+      assert.equal(p.ceiling, 3);
+      assert.equal(p.maxHours, 12);
+    },
+  );
 });
