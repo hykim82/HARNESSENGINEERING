@@ -25,6 +25,18 @@
 // 붙여 자신을 호출하지 않는다(grep으로 확인 가능 -- 이 파일 자신을
 // 제외하고 `--confirm`을 조립하는 코드 0건).
 //
+// HYK-372 -- `register --confirm`은 `/F`로 같은 이름의 라이브 작업을 통째로
+// 덮어쓴다. 그래서 사람이 라이브 정의에 손으로 덧붙인 인자(각성 3종 ·
+// outbox-dir · residue-registry · relay-inbox 등)가 조용히 사라졌다. 이제
+// `register --confirm`은 등록 «전에» 같은 이름의 라이브 정의를 주입된
+// exec(`schtasks /Query /TN <이름> /XML ONE`)로 먼저 읽고, «라이브에 있는데
+// 계획에 없는 토큰»이 하나라도 있으면 기본은 등록하지 않고 그 목록과 함께
+// 거부한다(EXIT_CODE.LIVE_ARGS_REFUSED). `--preserve-live-args`를 명시했을
+// 때만 그 토큰 묶음을 계획 인자 뒤에 원래 순서대로 덧붙여 등록한다. 라이브
+// 정의를 읽지 못하면(조회 실패 · XML 깨짐 · 해독 불가) 등록하지 않는다
+// (fail-closed, EXIT_CODE.LIVE_READ_FAILED). 인자의 «성질»을 검사하지 않는다
+// (HYK-369의 교훈) -- 오직 «라이브에 있고 계획에 없는가»만 본다.
+//
 // Node 20 호환(ESM 표준 API만 사용).
 
 import { execFileSync } from "node:child_process";
@@ -44,6 +56,10 @@ export const EXIT_CODE = Object.freeze({
   PLAN_REJECTED: 3,
   EXEC_FAILED: 4,
   NOT_EXECUTED: 10,
+  // HYK-372: 라이브에 계획 밖 인자가 있어 등록을 거부했다(기본 거동).
+  LIVE_ARGS_REFUSED: 5,
+  // HYK-372: 라이브 정의를 읽지 못해(또는 해독하지 못해) 등록을 거부했다.
+  LIVE_READ_FAILED: 6,
 });
 
 export const DEFAULT_STALE_AFTER_SECONDS = 900; // 15분(등록 주기의 여러 배 -- 호출자가 --stale-after-s로 조정 가능).
@@ -68,6 +84,7 @@ const NUMBER_FLAGS = Object.freeze({
 const BOOLEAN_FLAGS = Object.freeze({
   "--json": "json",
   "--confirm": "confirm",
+  "--preserve-live-args": "preserveLiveArgs",
 });
 
 // HYK-369 P2-1: schtasks 자체가 Windows 전용이라 이 파일도 실질적으로
@@ -111,6 +128,7 @@ function parseCommonArgs(argv) {
     now: null,
     json: false,
     confirm: false,
+    preserveLiveArgs: false,
     staleAfterSeconds: DEFAULT_STALE_AFTER_SECONDS,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -185,6 +203,280 @@ function runPlan(cli, existsFn) {
   return formatPlanOutput(built, cli);
 }
 
+// ---------------------------------------------------------------------------
+// HYK-372 -- 라이브 정의 읽기 · 비교. 이 아래는 전부 «라이브에 있는데 계획에
+// 없는 토큰»만 구하는 일이다(인자의 성질은 보지 않는다).
+// ---------------------------------------------------------------------------
+
+function firstLine(text) {
+  const line = String(text ?? "")
+    .split(/\r?\n/)
+    .find((l) => l.trim() !== "");
+  return line ? line.trim() : "";
+}
+
+// 공백으로 나누되 큰따옴표 안의 공백은 한 토큰으로 본다. raw = 원문 조각(보존할
+// 때 그대로 다시 붙인다 -- 인용을 새로 조립하지 않는다), value = 따옴표를 벗긴
+// 값(비교용). 따옴표가 닫히지 않으면 {ok:false}.
+function tokenizeArguments(text) {
+  const tokens = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) i++;
+    if (i >= n) break;
+    const start = i;
+    let value = "";
+    let inQuote = false;
+    while (i < n && (inQuote || !/\s/.test(text[i]))) {
+      if (text[i] === '"') inQuote = !inQuote;
+      else value += text[i];
+      i++;
+    }
+    if (inQuote) return { ok: false, tokens: [] };
+    tokens.push({ raw: text.slice(start, i), value });
+  }
+  return { ok: true, tokens };
+}
+
+function decodeXmlText(s) {
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|lt|gt|amp|quot|apos);/g, (m, e) => {
+    if (e === "lt") return "<";
+    if (e === "gt") return ">";
+    if (e === "amp") return "&";
+    if (e === "quot") return '"';
+    if (e === "apos") return "'";
+    const code =
+      e[1] === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    return Number.isInteger(code) && code >= 0 && code <= 0x10ffff
+      ? String.fromCodePoint(code)
+      : m;
+  });
+}
+
+// `schtasks /Query /XML ONE` 출력에서 Exec 동작 하나의 Command · Arguments 를
+// 뽑는다. 예상 밖 모양(루트 없음 · Exec 0개 또는 2개 이상 · Command 비어 있음 ·
+// 해독 실패 흔적 U+FFFD)은 전부 {ok:false} -- 모르는 모양은 비교하지 않고 멈춘다.
+function parseLiveExec(xml) {
+  if (xml.includes("\uFFFD")) {
+    return {
+      ok: false,
+      detail:
+        "라이브 정의 출력에 해독 실패 문자(U+FFFD)가 있다 -- 콘솔 코드페이지 때문에 경로가 깨졌을 수 있어 신뢰하지 않는다",
+    };
+  }
+  if (!/<Task\b/.test(xml)) {
+    return {
+      ok: false,
+      detail: "라이브 정의 출력이 작업 XML(<Task>)이 아니다",
+    };
+  }
+  const execBlocks = xml.match(/<Exec\b[\s\S]*?<\/Exec>/g) ?? [];
+  if (execBlocks.length !== 1) {
+    return {
+      ok: false,
+      detail: `라이브 정의의 실행 동작(<Exec>)이 ${execBlocks.length}개다 -- 1개만 아는 모양이다`,
+    };
+  }
+  const cmdMatch = /<Command>([\s\S]*?)<\/Command>/.exec(execBlocks[0]);
+  const command = cmdMatch ? decodeXmlText(cmdMatch[1]).trim() : "";
+  if (command === "") {
+    return { ok: false, detail: "라이브 정의의 <Command>가 비어 있거나 없다" };
+  }
+  const argMatch = /<Arguments>([\s\S]*?)<\/Arguments>/.exec(execBlocks[0]);
+  const argumentsText = argMatch ? decodeXmlText(argMatch[1]).trim() : "";
+  return { ok: true, command, argumentsText };
+}
+
+function isFlagToken(t) {
+  return /^--?[A-Za-z]/.test(t.raw);
+}
+
+// 비교용 값 정규화 -- 이 도구는 Windows 전용이라 경로 구분자 · 대소문자를 접는다
+// (라이브는 `C:/…`, 계획은 `C:\…`로 같은 경로를 다르게 적는다).
+function normalizeValue(v) {
+  return v.replace(/\\/g, "/").toLowerCase();
+}
+
+// 값을 가진 플래그(`--flag <값>`)는 값과 한 묶음, 나머지는 토큰 하나가 한 묶음.
+// key 는 «계획에 이미 있는가» 비교용(플래그는 이름만 -- 값이 다른 것은 계획이
+// 의도해 바꾸는 값이다).
+function groupBundles(tokens) {
+  const bundles = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (isFlagToken(t)) {
+      const key = `flag:${t.value.split("=")[0].toLowerCase()}`;
+      const next = tokens[i + 1];
+      if (next && !isFlagToken(next)) {
+        bundles.push({ key, raws: [t.raw, next.raw] });
+        i++;
+      } else {
+        bundles.push({ key, raws: [t.raw] });
+      }
+    } else {
+      bundles.push({ key: `pos:${normalizeValue(t.value)}`, raws: [t.raw] });
+    }
+  }
+  return bundles;
+}
+
+// 실행기(watch-run.mjs) 토큰을 기준으로 앞(launcher)과 뒤(실행기 인자)로 가른다.
+function splitAtRunner(tokens, runnerBase) {
+  const idx = tokens.findIndex(
+    (t) => winPath.basename(t.value).toLowerCase() === runnerBase,
+  );
+  if (idx < 0) return null;
+  return { head: tokens.slice(0, idx), tail: tokens.slice(idx + 1) };
+}
+
+function normalizeTaskName(name) {
+  return name.replace(/^\\+/, "").toLowerCase();
+}
+
+// 라이브 정의 읽기. «라이브 없음»과 «조회 실패»는 오류 문구(로캘마다 다르다)로
+// 가르지 않는다 -- /XML 조회가 실패하면 작업 목록(/FO CSV /NH)을 따로 읽어 이름이
+// 목록에 없을 때만 «없음», 목록에 있거나 목록도 못 읽으면 «조회 실패»로 본다.
+function readLiveXml(exec, taskName) {
+  try {
+    const out = exec("schtasks", ["/Query", "/TN", taskName, "/XML", "ONE"], {
+      encoding: "utf8",
+    });
+    return { kind: "found", xml: String(out ?? "") };
+  } catch (queryErr) {
+    const queryDetail = firstLine(queryErr && queryErr.message);
+    let listing;
+    try {
+      listing = String(
+        exec("schtasks", ["/Query", "/FO", "CSV", "/NH"], {
+          encoding: "utf8",
+        }) ?? "",
+      );
+    } catch (listErr) {
+      return {
+        kind: "unreadable",
+        detail: `/Query /XML 실패(${queryDetail}) · 작업 목록 조회도 실패(${firstLine(listErr && listErr.message)})`,
+      };
+    }
+    const names = listing
+      .split(/\r?\n/)
+      .map((l) => /^"([^"]*)"/.exec(l.trim()))
+      .filter(Boolean)
+      .map((m) => normalizeTaskName(m[1]));
+    if (names.includes(normalizeTaskName(taskName))) {
+      return {
+        kind: "unreadable",
+        detail: `작업은 목록에 있으나 /Query /XML 이 실패했다(${queryDetail})`,
+      };
+    }
+    return { kind: "absent" };
+  }
+}
+
+function liveReadFailed(detail) {
+  return {
+    ok: false,
+    output: `LIVE_READ_FAILED: 라이브 예약 작업 정의를 읽거나 해독하지 못해 등록하지 않았다(fail-closed, schtasks /Create 호출 0) -- ${detail}`,
+    exitCode: EXIT_CODE.LIVE_READ_FAILED,
+  };
+}
+
+// plan = buildSchedulePlan 의 plan. -> {ok:true, missing:[{key, raws}]} 또는
+// {ok:false, output, exitCode}. missing = 라이브 실행기 인자 중 계획에 없는 묶음
+// (라이브 원문 순서).
+function compareLiveTask(plan, exec) {
+  const live = readLiveXml(exec, plan.taskName);
+  if (live.kind === "absent") return { ok: true, missing: [] };
+  if (live.kind === "unreadable") return liveReadFailed(live.detail);
+  const parsed = parseLiveExec(live.xml);
+  if (!parsed.ok) return liveReadFailed(parsed.detail);
+  const liveArgs = tokenizeArguments(parsed.argumentsText);
+  if (!liveArgs.ok) {
+    return liveReadFailed("라이브 Arguments 의 큰따옴표가 짝이 맞지 않는다");
+  }
+  const planArgs = tokenizeArguments(plan.commandLine);
+  const runnerBase = winPath.basename(plan.runnerPath).toLowerCase();
+  const liveSplit = splitAtRunner(
+    [{ raw: parsed.command, value: parsed.command }, ...liveArgs.tokens],
+    runnerBase,
+  );
+  const planSplit = splitAtRunner(planArgs.tokens, runnerBase);
+  if (!liveSplit || !planSplit) {
+    return liveReadFailed(
+      `라이브 정의에서 실행기(${runnerBase})를 찾지 못했다 -- 이 도구가 아는 모양이 아니라 비교할 수 없다`,
+    );
+  }
+  // 실행기 «앞» 옵션(예: node 옵션)은 뒤에 덧붙이는 방식으로 보존할 수 없다.
+  const planHeadFlags = new Set(
+    planSplit.head.filter(isFlagToken).map((t) => t.value.toLowerCase()),
+  );
+  const strayHead = liveSplit.head
+    .filter(isFlagToken)
+    .filter((t) => !planHeadFlags.has(t.value.toLowerCase()));
+  if (strayHead.length > 0) {
+    return liveReadFailed(
+      `라이브 실행기 앞부분에 계획에 없는 옵션이 있어 덧붙이는 방식으로 보존할 수 없다: ${strayHead.map((t) => t.raw).join(" ")}`,
+    );
+  }
+  const planKeys = new Set(groupBundles(planSplit.tail).map((b) => b.key));
+  const missing = groupBundles(liveSplit.tail).filter(
+    (b) => !planKeys.has(b.key),
+  );
+  return { ok: true, missing };
+}
+
+// 계획의 `/TR` 값 뒤에 보존할 원문 토큰을 덧붙인 새 인자 배열. `/TR`이 없으면 null.
+function appendToTrArgs(args, raws) {
+  const idx = args.indexOf("/TR");
+  if (idx < 0 || idx + 1 >= args.length) return null;
+  const out = args.slice();
+  out[idx + 1] = `${args[idx + 1]} ${raws.join(" ")}`;
+  return out;
+}
+
+// register 가 실제로 부를 schtasks 인자를 정한다. 라이브를 읽고 -> 계획 밖 토큰이
+// 없으면 계획 인자 그대로 · 있으면 기본 거부 / --preserve-live-args 면 덧붙임.
+// -> {stop:{output,exitCode}} (등록하지 않는다) 또는 {stop:null, finalArgs, preservedNote}.
+function resolveRegisterArgs(cli, plan, exec) {
+  const live = compareLiveTask(plan, exec);
+  if (!live.ok) {
+    return { stop: { output: live.output, exitCode: live.exitCode } };
+  }
+  if (live.missing.length === 0) {
+    return { stop: null, finalArgs: plan.registerArgs, preservedNote: "" };
+  }
+  const listed = live.missing.map((b) => b.raws.join(" "));
+  const bullets = listed.map((l) => `  ${l}`).join("\n");
+  if (!cli.preserveLiveArgs) {
+    return {
+      stop: {
+        output: `LIVE_ARGS_WOULD_BE_DROPPED: 라이브 예약 작업 ${plan.taskName} 의 인자 중 계획에 없는 ${listed.length}묶음이 있다 -- 이대로 /F 로 덮어쓰면 조용히 사라진다. 등록하지 않았다(schtasks /Create 호출 0).\n빠질 토큰(라이브 원문 순서):\n${bullets}\n보존하려면 같은 명령에 --preserve-live-args 를 붙여라(계획 인자 뒤에 위 순서대로 덧붙여 등록한다).`,
+        exitCode: EXIT_CODE.LIVE_ARGS_REFUSED,
+      },
+    };
+  }
+  const preservedArgs = appendToTrArgs(
+    plan.registerArgs,
+    live.missing.flatMap((b) => b.raws),
+  );
+  if (!preservedArgs) {
+    return {
+      stop: {
+        output: "PLAN_REJECTED (TR_ARG_MISSING)",
+        exitCode: EXIT_CODE.PLAN_REJECTED,
+      },
+    };
+  }
+  return {
+    stop: null,
+    finalArgs: preservedArgs,
+    preservedNote: `\n라이브 인자 ${listed.length}묶음을 보존해 등록했다(계획 인자 뒤, 라이브 원문 순서):\n${bullets}`,
+  };
+}
+
+const DRY_RUN_LIVE_NOTE =
+  "라이브 대조: --confirm 없이는 라이브 정의를 읽지 않는다(드라이런은 schtasks 를 부르지 않는다). --confirm 으로 실행하면 등록 전에 라이브 정의를 먼저 읽고, 계획에 없는 라이브 인자가 있으면 등록하지 않고 거부한다(보존하려면 --preserve-live-args).";
+
 // register/unregister 공용 -- `--confirm` 없으면 계획만 출력하고 종료
 // (★mutation #1 표적: 아래 `if (!cli.confirm)` 가드가 이 파일의 핵심
 // 안전 장치다).
@@ -206,9 +498,18 @@ function runRegisterOrUnregister(cli, kind, exec, existsFn) {
       exitCode: EXIT_CODE.NOT_EXECUTED,
     };
   }
+  let finalArgs = args;
+  let preservedNote = "";
+  if (kind === "register") {
+    // HYK-372: `/F` 로 덮어쓰기 «전에» 라이브 정의를 먼저 읽는다.
+    const resolved = resolveRegisterArgs(cli, built.plan, exec);
+    if (resolved.stop) return resolved.stop;
+    finalArgs = resolved.finalArgs;
+    preservedNote = resolved.preservedNote;
+  }
   try {
-    const stdout = exec("schtasks", args, { encoding: "utf8" });
-    return { output: stdout, exitCode: EXIT_CODE.OK };
+    const stdout = exec("schtasks", finalArgs, { encoding: "utf8" });
+    return { output: `${stdout}${preservedNote}`, exitCode: EXIT_CODE.OK };
   } catch (err) {
     return {
       output: `EXEC_FAILED: ${err && err.message ? err.message : String(err)}`,
@@ -256,8 +557,12 @@ export function runScheduleWire(argv, deps = {}) {
   const [sub, ...rest] = argv;
   const cli = parseCommonArgs(rest);
   if (sub === "plan") return runPlan(cli, existsFn);
-  if (sub === "register")
-    return runRegisterOrUnregister(cli, "register", exec, existsFn);
+  if (sub === "register") {
+    const result = runRegisterOrUnregister(cli, "register", exec, existsFn);
+    return result.exitCode === EXIT_CODE.NOT_EXECUTED
+      ? { ...result, output: `${result.output}\n\n${DRY_RUN_LIVE_NOTE}` }
+      : result;
+  }
   if (sub === "unregister")
     return runRegisterOrUnregister(cli, "unregister", exec, existsFn);
   if (sub === "status") return runStatus(cli, readFn);
