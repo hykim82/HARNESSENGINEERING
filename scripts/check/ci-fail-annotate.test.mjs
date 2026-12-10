@@ -485,10 +485,17 @@ test("CLI 는 어떤 입력에서도 종료 코드 0: 인자 없음(.harness 기
   } finally {
     rmSync(emptyCwd, { recursive: true, force: true });
   }
-  cases.push([
-    "missing dir",
-    runCli([join(tmpdir(), "ci-fail-annotate-nonexistent-dir-0")]),
-  ]);
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 부모 폴더 안의 없는 하위 폴더를 «없는 폴더» 로 준다.
+  const absentParent = mkdtempSync(join(tmpdir(), "ci-fail-annotate-absent-"));
+  try {
+    cases.push([
+      "missing dir",
+      runCli([join(absentParent, "ci-fail-annotate-nonexistent-dir-0")]),
+    ]);
+  } finally {
+    rmSync(absentParent, { recursive: true, force: true });
+  }
   const bareDir = mkdtempSync(join(tmpdir(), "ci-fail-annotate-bare-"));
   try {
     // a directory that exists but holds no full-runner-<N>.log

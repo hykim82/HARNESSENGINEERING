@@ -1155,13 +1155,20 @@ test("collectOutboxHeaderCounts: outboxDir 미지정 -> 미결선(UNKNOWN 재료
 });
 
 test("collectOutboxHeaderCounts: 경로 자체 읽기 실패(readdir 실패) -> UNKNOWN(사유)", () => {
-  const result = collectOutboxHeaderCounts({
-    outboxDir: join(tmpdir(), "nc-pcw-outbox-does-not-exist-xyz"),
-    windowStartMs: 0,
-    windowEndMs: NOW,
-  });
-  assert.equal(result.known, false);
-  assert.ok(result.reason.includes("보내는함 읽기 실패"));
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 부모 폴더 안의 없는 하위 폴더를 보내는함으로 준다.
+  const absentParent = tmpDir("hyk510-pcw-absent-");
+  try {
+    const result = collectOutboxHeaderCounts({
+      outboxDir: join(absentParent, "nc-pcw-outbox-does-not-exist-xyz"),
+      windowStartMs: 0,
+      windowEndMs: NOW,
+    });
+    assert.equal(result.known, false);
+    assert.ok(result.reason.includes("보내는함 읽기 실패"));
+  } finally {
+    fs.rmSync(absentParent, { recursive: true, force: true });
+  }
 });
 
 test("collectOutboxHeaderCounts: 개별 파일 stat/읽기 실패는 조용히 0으로 접히지 않고 readFailures로 값이 남는다", () => {

@@ -78,11 +78,13 @@ test("loadPinnedPublicKeys: refuses invalid JSON", () => {
 });
 
 test("loadPinnedPublicKeys: refuses unreadable path", () => {
-  const result = loadPinnedPublicKeys(
-    join(tmpdir(), "does-not-exist-pin.json"),
-  );
-  assert.equal(result.ok, false);
-  assert.match(result.reason, /cannot read/);
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 폴더 안의 없는 파일을 읽게 한다(같은 «읽을 수 없는 경로»).
+  withTempDir((dir) => {
+    const result = loadPinnedPublicKeys(join(dir, "does-not-exist-pin.json"));
+    assert.equal(result.ok, false);
+    assert.match(result.reason, /cannot read/);
+  });
 });
 
 test("loadPinnedPublicKeys: refuses an entry missing key_id/public_key_pem", () => {

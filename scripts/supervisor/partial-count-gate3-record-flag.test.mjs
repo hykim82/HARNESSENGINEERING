@@ -244,7 +244,11 @@ test("F1 켜짐: JSON 객체 ∧ enabled 정확히 true -> on · 사유 ENABLED 
 test("F2 없음 -> off ABSENT(감시 폴더 없음 · 폴더 인자 없음 · 빈 문자열 포함)", () => {
   const off = { on: false, reason: R().ABSENT };
   assert.deepEqual(judge(flagDir(undefined)), off);
-  assert.deepEqual(judge(join(tmpdir(), "nc-g3flag-no-such-dir-xyz")), off);
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신 합성 부모 폴더 안의 없는 하위 폴더.
+  assert.deepEqual(
+    judge(join(tmpDir("hyk510-g3flag-absent-"), "nc-g3flag-no-such-dir-xyz")),
+    off,
+  );
   assert.deepEqual(judge(undefined), off);
   assert.deepEqual(judge(""), off);
 });

@@ -720,7 +720,12 @@ test("C1b 전달 폴더를 못 읽음: 교차 칸만 UNKNOWN(사유) — 0 아�
   const { text } = await run({
     list: [recPr()],
     details: { 101: detailOf(101, HANYONG) },
-    relayGlob: join(tmpdir(), "nc-g3rec-no-such-dir-zzz", "전달-*.md"),
+    // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신 합성 부모 폴더 안의 없는 하위 폴더.
+    relayGlob: join(
+      tmpDir("hyk510-g3rec-absent-"),
+      "nc-g3rec-no-such-dir-zzz",
+      "전달-*.md",
+    ),
   });
   const cross = crossLine(text);
   assert.ok(cross.includes("UNKNOWN("), cross);
