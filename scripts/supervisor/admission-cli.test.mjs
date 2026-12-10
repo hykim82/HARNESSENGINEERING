@@ -1605,3 +1605,115 @@ test("HYK-474 admit: an unwritable inbox never blocks the admission (exit 0), an
     rmSync(room.dir, { recursive: true, force: true });
   }
 });
+
+// ===========================================================================
+// HYK-474 조각 A 2R -- 검토 1R P1 재현 2입력을 «자식 프로세스» 끝까지(종료 코드 ·
+// stdout CAP_SOURCE 줄 원문 · stderr). 1R 판은 reason_ref = 보내는함 «폴더 자체»
+// 와 `보내는함/../받는함/note.md` 에서 올림이 APPLIED 되어 3번째 admit 이
+// cap=3 으로 통과했다. 자식이 실제 시계를 읽으므로 덮어쓰기 파일의 시각은
+// 시험이 실행 시점 실제 시계에서 계산해 심는다(writeOverrideFile = -1h/+5h).
+//
+// 정직 한계: 보내는함 폴더 «모양»만 보는 한계(P2-1)는 이 칸으로 닫히지 않는다.
+// ===========================================================================
+async function runChildAdmit(room, id, extra) {
+  const argv = [
+    CLI_PATH,
+    "admit",
+    "--ledger",
+    room.ledger,
+    "--lock",
+    room.lock,
+    "--reservation-id",
+    id,
+    "--cap-path",
+    room.capPath,
+    ...extra,
+  ];
+  const split = (s) =>
+    String(s ?? "")
+      .split(/\r?\n/)
+      .filter(Boolean);
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, argv);
+    return { code: 0, lines: split(stdout), errLines: split(stderr) };
+  } catch (err) {
+    return {
+      code: err.code,
+      lines: split(err.stdout),
+      errLines: split(err.stderr),
+    };
+  }
+}
+
+async function admitTwiceThenThird(room) {
+  const first = await runChildAdmit(room, "r1", overrideFlags(room));
+  const second = await runChildAdmit(room, "r2", overrideFlags(room));
+  const third = await runChildAdmit(room, "r3", overrideFlags(room));
+  return { first, second, third };
+}
+
+test("HYK-474 2R admit (child process): RAISE with reason_ref = the 보내는함 FOLDER itself -> exit 3 at cap 2, CAP_SOURCE says UNRECORDED (1R admitted cap=3)", async () => {
+  const room = overrideRoom();
+  try {
+    const folderRef = `${dirname(room.ref)}/`;
+    const { text, expires } = writeOverrideFile(room, {
+      reason_ref: folderRef,
+    });
+    const { first, second, third } = await admitTwiceThenThird(room);
+    assert.equal(first.code, 0);
+    assert.equal(second.code, 0);
+    assert.equal(third.code, 3, third.lines.join("|"));
+    assert.deepEqual(third.lines, [
+      `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=UNRECORDED expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_BLOCKED active=2 cap=2",
+    ]);
+    assert.deepEqual(third.errLines, [
+      "CAP_SOURCE detail: reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)",
+    ]);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 2R admit (child process): RAISE with reason_ref = 보내는함/../받는함/note.md (a real inbox file reached through dot-dot) -> exit 3 at cap 2, CAP_SOURCE says UNRECORDED (1R admitted cap=3)", async () => {
+  const room = overrideRoom();
+  try {
+    const inboxDir = join(room.dir, "통역", "받는함");
+    mkdirSync(inboxDir, { recursive: true });
+    writeFileSync(join(inboxDir, "note.md"), "상신\n");
+    const dotdotRef = `${dirname(room.ref)}/../받는함/note.md`;
+    const { text, expires } = writeOverrideFile(room, {
+      reason_ref: dotdotRef,
+    });
+    const { first, second, third } = await admitTwiceThenThird(room);
+    assert.equal(first.code, 0);
+    assert.equal(second.code, 0);
+    assert.equal(third.code, 3, third.lines.join("|"));
+    assert.deepEqual(third.lines, [
+      `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=UNRECORDED expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_BLOCKED active=2 cap=2",
+    ]);
+    assert.deepEqual(third.errLines, [
+      "CAP_SOURCE detail: reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)",
+    ]);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-474 2R admit (child process): control -- the real 보내는함 file still raises, the 3rd admit passes at cap=3 (the repair does not over-reject)", async () => {
+  const room = overrideRoom();
+  try {
+    const { text, expires } = writeOverrideFile(room);
+    const { first, third } = await admitTwiceThenThird(room);
+    assert.equal(first.code, 0);
+    assert.equal(third.code, 0, third.lines.join("|"));
+    assert.deepEqual(third.lines, [
+      `CAP_SOURCE source=override applied=3 repo=2 ceiling=3 override=APPLIED expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_ADMITTED reservation=r3 active_before=2 cap=3",
+    ]);
+    assert.deepEqual(third.errLines, []);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});

@@ -38,7 +38,7 @@
 //   폴백하지 않는다 -- 그 폴백이 곧 되살아난 코드 상수다(한용 14:47
 //   확정, coder-task.md §2).
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 export const CONCURRENCY_CAP_REASON = Object.freeze({
   INVALID_ARGUMENTS: "INVALID_ARGUMENTS",
@@ -155,6 +155,9 @@ export function readConcurrencyCap(args) {
 // - «올리는»(값 > 저장소 값) 덮어쓰기는 reason_ref 가 `보내는함`(책임자
 //   판정) 폴더 아래여야 한다. «내리는» 것은 reason_ref 가 실존하기만 하면
 //   된다(ORCH 단독). 위반은 UNRECORDED.
+// - reason_ref 는 올림 · 내림 모두 «실존하는 일반 파일»이어야 하고(폴더 · 없는
+//   경로 = UNRECORDED), 경로에 `.` · `..` · 빈 칸이 하나라도 있으면 정규화하지
+//   않고 거부한다(fail-closed · 검토 1R P1).
 // - 상한의 상한 초과는 «깎아 쓰지 않는다»(clamp 0) -- 파일 전체를 무시하고
 //   ABOVE_CEILING. 깎아 쓰면 기록되지 않은 값이 조용히 적용되기 때문이다.
 // - 만료(지금 >= expires_at)는 EXPIRED. 창(expires - written)이 0 이하이거나
@@ -187,7 +190,8 @@ export const CAP_OVERRIDE_STATUS = Object.freeze({
 });
 
 // time-authority.mjs MAX_FUTURE_SKEW_MS 와 같은 값(5분). 새 import 를 만들지
-// 않기 위해 값만 옮겼다 -- 두 값이 어긋나면 이 파일 시험이 5분 경계로 잡는다.
+// 않기 위해 값만 옮겼다 -- ⚠️두 값이 어긋나도 시험이 잡지 못한다(시험은
+// time-authority.mjs 를 읽지 않고 이 파일의 5분 경계만 고정한다 · 검토 1R P2-4).
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const MS_PER_HOUR = 60 * 60 * 1000;
 const KST_OFFSET = "+09:00";
@@ -223,6 +227,17 @@ function toEpochMs(now) {
 function isUnderOutbox(refPath) {
   const segments = refPath.replace(/\\/g, "/").split("/");
   return segments.slice(0, -1).includes(OUTBOX_SEGMENT);
+}
+
+// reason_ref 경로에 빈 칸 · `.` · `..` (점과 공백뿐인 칸 포함) 이 하나라도 있는가.
+// 정규화하지 않고 «거부»한다(fail-closed) -- `..` 는 OS 가 글자 단위로 먼저 접어서
+// 글자로는 보내는함인데 실제 위치는 받는함인 경로를 만들 수 있다. 절대 경로의
+// 앞머리(드라이브 `D:\` · 루트 `/` · UNC `\\`)는 빈 칸으로 세지 않는다.
+const ROOT_PREFIX = /^(?:[A-Za-z]:[\\/]|[\\/]{1,2})/;
+const DEGENERATE_SEGMENT = /^[. ]*$/;
+function hasNonCanonicalSegment(refPath) {
+  const rest = refPath.replace(ROOT_PREFIX, "");
+  return rest.split(/[\\/]/).some((seg) => DEGENERATE_SEGMENT.test(seg));
 }
 
 function isRecordedString(v) {
@@ -379,6 +394,13 @@ function refIsPresent(refExists, refPath) {
 }
 
 function checkReason(doc, repo, refExists) {
+  // 올림 · 내림 · 같은 값 모두 같은 규칙(검토 1R P1): 모양 거부 -> 실존 일반 파일.
+  if (hasNonCanonicalSegment(doc.reason_ref)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.UNRECORDED,
+      "reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)",
+    );
+  }
   if (!refIsPresent(refExists, doc.reason_ref)) {
     return verdict(
       CAP_OVERRIDE_STATUS.UNRECORDED,
@@ -508,15 +530,20 @@ export function readOverrideFile(overridePath, readFn) {
   }
 }
 
-// reason_ref 는 «절대 경로의 실존 파일»이어야 한다(상대 경로는 실행 위치에
-// 따라 답이 달라지므로 받지 않는다). 드라이브 문자 · 루트 · UNC 모양만 본다.
+// reason_ref 는 «절대 경로의 실존 일반 파일»이어야 한다(상대 경로는 실행 위치에
+// 따라 답이 달라지므로 받지 않는다 · 폴더는 파일이 아니다 -- 검토 1R P1). 드라이브
+// 문자 · 루트 · UNC 모양만 본다. `.`/`..`/빈 칸 거부는 판정 쪽(hasNonCanonicalSegment)
+// 이 한다.
 const ABSOLUTE_PATH_SHAPE = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
 export function defaultRefExists(refPath) {
-  return (
-    typeof refPath === "string" &&
-    ABSOLUTE_PATH_SHAPE.test(refPath) &&
-    existsSync(refPath)
-  );
+  if (typeof refPath !== "string" || !ABSOLUTE_PATH_SHAPE.test(refPath)) {
+    return false;
+  }
+  try {
+    return statSync(refPath).isFile();
+  } catch {
+    return false;
+  }
 }
 
 // formatCapSourceLine(resolved, sha8) -> 한 줄(admission-cli 가 플래그가 있을

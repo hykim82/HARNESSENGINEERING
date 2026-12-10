@@ -26,7 +26,9 @@ import {
   buildCapOverrideRecord,
   formatCapOverrideNotice,
   CAP_OVERRIDE_SCHEMA_VERSION,
+  defaultRefExists,
 } from "./concurrency-cap-adapter.mjs";
+import { mkdirSync } from "node:fs";
 
 function withTempCapFile(content, fn) {
   const dir = mkdtempSync(join(tmpdir(), "nc-concurrency-cap-"));
@@ -736,4 +738,168 @@ test("HYK-474 readCapPolicy: extra policy keys do not change readConcurrencyCap'
       assert.equal(p.maxHours, 12);
     },
   );
+});
+
+// ===========================================================================
+// HYK-474 조각 A 2R -- 검토 1R P1 수리: reason_ref 는 «실존하는 일반 파일»만
+// 근거가 되고, 경로에 `.` · `..` · 빈 칸이 하나라도 있으면 정규화하지 않고
+// 거부한다(올림 · 내림 같게). 1R 판은 보내는함 «폴더 자체» · `..` 경로로 올림이
+// APPLIED(applied=3) 되었다.
+//
+// 이 칸들은 «실제» defaultRefExists 를 쓴다(스텁 아님) -- 합성 임시 폴더에
+// 통역/보내는함/ruling.md · 통역/받는함/note.md 를 만들고(받는함 아래 `보내는함`
+// 폴더는 «없다»), 검토 재현 입력 4개를 그대로 넣는다. 기대값은 전부 이 시험의
+// 리터럴이다. 시각은 FIXED_NOW 주입(실제 시계 0).
+//
+// 정직 한계: 보내는함 검사는 여전히 «폴더 이름이 보내는함인 칸» 모양만 본다(P2-1
+// 은 책임자 판정 대기 -- 이 칸들이 진짜 통역 뿌리를 증명하지 않는다).
+// ===========================================================================
+function withRefTree(fn) {
+  const base = mkdtempSync(join(tmpdir(), "cap-ref-tree-"));
+  try {
+    const outbox = join(base, "통역", "보내는함");
+    const inbox = join(base, "통역", "받는함");
+    mkdirSync(outbox, { recursive: true });
+    mkdirSync(inbox, { recursive: true });
+    const outFile = join(outbox, "ruling.md");
+    const inFile = join(inbox, "note.md");
+    writeFileSync(outFile, "판정\n");
+    writeFileSync(inFile, "상신\n");
+    fn({ base, outbox, inbox, outFile, inFile });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+function resolveReal(ref, value) {
+  return resolveWith(
+    overrideText({ reason_ref: ref, global_hard_cap: value }),
+    { refExists: defaultRefExists },
+  );
+}
+
+test("HYK-474 2R ref: control -- a real regular file under 보내는함 raises to 3, a real file under 받는함 lowers to 1 (real defaultRefExists)", () => {
+  withRefTree((t) => {
+    const up = resolveReal(t.outFile, 3);
+    assert.equal(up.status, "APPLIED");
+    assert.equal(up.applied, 3);
+    const down = resolveReal(t.inFile, 1);
+    assert.equal(down.status, "APPLIED");
+    assert.equal(down.applied, 1);
+  });
+});
+
+test("HYK-474 2R ref: RAISE with reason_ref = the 보내는함 FOLDER itself (trailing separator) -> UNRECORDED, repo value 2", () => {
+  withRefTree((t) => {
+    const r = resolveReal(`${t.outbox}/`, 3);
+    assert.equal(r.status, "UNRECORDED");
+    assert.equal(r.applied, 2);
+    assert.equal(r.source, "repo");
+    const bare = resolveReal(t.outbox, 3);
+    assert.equal(bare.status, "UNRECORDED");
+    assert.equal(bare.applied, 2);
+  });
+});
+
+test("HYK-474 2R ref: RAISE with reason_ref = <보내는함>/. -> UNRECORDED, repo value 2", () => {
+  withRefTree((t) => {
+    const r = resolveReal(`${t.outbox}/.`, 3);
+    assert.equal(r.status, "UNRECORDED");
+    assert.equal(r.applied, 2);
+  });
+});
+
+test("HYK-474 2R ref: RAISE with reason_ref = <보내는함>/../받는함/note.md (real file, dot-dot walks into the inbox) -> UNRECORDED", () => {
+  withRefTree((t) => {
+    const ref = `${t.outbox}/../받는함/note.md`;
+    assert.equal(
+      defaultRefExists(ref),
+      true,
+      "premise: the OS folds this path onto the real inbox file",
+    );
+    const r = resolveReal(ref, 3);
+    assert.equal(r.status, "UNRECORDED");
+    assert.equal(r.applied, 2);
+  });
+});
+
+test("HYK-474 2R ref: RAISE with reason_ref = <받는함>/보내는함/../note.md (the 받는함/보내는함 folder does not exist) -> UNRECORDED", () => {
+  withRefTree((t) => {
+    const ref = `${t.inbox}/보내는함/../note.md`;
+    const r = resolveReal(ref, 3);
+    assert.equal(r.status, "UNRECORDED");
+    assert.equal(r.applied, 2);
+  });
+});
+
+test("HYK-474 2R ref: dot-dot / dot / empty path segment is rejected BEFORE refExists is asked (fake refExists always true), raising and lowering alike", () => {
+  const refs = [
+    "D:\\문서관리\\통역\\보내는함\\..\\받는함\\x.md",
+    "D:\\문서관리\\통역\\보내는함\\.\\x.md",
+    "D:\\문서관리\\통역\\보내는함\\\\x.md",
+    "D:/문서관리/통역/보내는함/../받는함/x.md",
+    "/data/통역/보내는함/./x.md",
+    "/data/통역/보내는함//x.md",
+    "D:\\문서관리\\통역\\보내는함\\...\\x.md",
+  ];
+  for (const ref of refs) {
+    for (const value of [3, 1]) {
+      const r = resolveWith(
+        overrideText({ reason_ref: ref, global_hard_cap: value }),
+        { refExists: () => true },
+      );
+      assert.equal(r.status, "UNRECORDED", `${ref} value=${value}`);
+      assert.equal(r.applied, 2, `${ref} value=${value}`);
+      assert.equal(r.source, "repo", `${ref} value=${value}`);
+    }
+  }
+});
+
+test("HYK-474 2R ref: LOWERING (value 1) with a folder / dot / dot-dot / missing reason_ref -> UNRECORDED, repo value 2 (same rule as raising)", () => {
+  withRefTree((t) => {
+    const refs = [
+      `${t.inbox}/`,
+      t.inbox,
+      `${t.inbox}/.`,
+      `${t.inbox}/../받는함/note.md`,
+      `${t.outbox}/../받는함/note.md`,
+      `${t.inbox}/없는파일.md`,
+    ];
+    for (const ref of refs) {
+      const r = resolveReal(ref, 1);
+      assert.equal(r.status, "UNRECORDED", ref);
+      assert.equal(r.applied, 2, ref);
+      assert.equal(r.source, "repo", ref);
+    }
+  });
+});
+
+test("HYK-474 2R ref: defaultRefExists accepts only an existing REGULAR file with an absolute path (folder · missing · relative · non-string -> false)", () => {
+  withRefTree((t) => {
+    assert.equal(defaultRefExists(t.outFile), true);
+    assert.equal(defaultRefExists(t.inFile), true);
+    assert.equal(defaultRefExists(t.outbox), false);
+    assert.equal(defaultRefExists(`${t.outbox}/`), false);
+    assert.equal(defaultRefExists(t.base), false);
+    assert.equal(defaultRefExists(join(t.outbox, "none.md")), false);
+    assert.equal(defaultRefExists("통역/보내는함/ruling.md"), false);
+    for (const bad of [undefined, null, 3, {}]) {
+      assert.equal(defaultRefExists(bad), false);
+    }
+  });
+});
+
+test("HYK-474 2R ref: a clean absolute path with a leading root / UNC prefix is NOT mistaken for an empty segment (POSIX and UNC raise still APPLIED with an accepting refExists)", () => {
+  for (const ref of [
+    "/data/통역/보내는함/판정.md",
+    "\\\\server\\share\\통역\\보내는함\\판정.md",
+    "D:\\통역\\보내는함\\판정.md",
+    "D:/통역/보내는함/판정.md",
+  ]) {
+    const r = resolveWith(overrideText({ reason_ref: ref }), {
+      refExists: () => true,
+    });
+    assert.equal(r.status, "APPLIED", ref);
+    assert.equal(r.applied, 3, ref);
+  }
 });
