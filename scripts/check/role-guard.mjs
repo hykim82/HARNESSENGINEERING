@@ -8,10 +8,13 @@ const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TASK_FILE_RE = /^\.harness\/[^/]+-task\.md$/i;
 const TASK_FILENAME_RE = /-task\.md$/i;
 const PACKET_LINE_RE = /^packet:\s*(\S+)/m;
+const CAP_FILE_RELATIVE = "scripts/supervisor/concurrency-cap.json";
 
 function repoRoot() {
   try {
-    return execSync("git rev-parse --show-toplevel", { encoding: "utf8" }).trim();
+    return execSync("git rev-parse --show-toplevel", {
+      encoding: "utf8",
+    }).trim();
   } catch {
     return process.cwd();
   }
@@ -45,7 +48,8 @@ function checkPacketDirective({ filePath, toolInput }) {
     return null;
   }
 
-  const isAbsolute = /^[a-zA-Z]:[\\/]/.test(packetPath) || packetPath.startsWith("/");
+  const isAbsolute =
+    /^[a-zA-Z]:[\\/]/.test(packetPath) || packetPath.startsWith("/");
   if (!isAbsolute) {
     return {
       ok: false,
@@ -63,6 +67,23 @@ function checkPacketDirective({ filePath, toolInput }) {
   return null;
 }
 
+// HYK-474 slice C (owner ruling 2125 section 4-5): HARNESS_ROLE unset or
+// unrecognized. The concurrency cap file is the one in-repo path that is
+// denied in this case; every other path keeps the warn-and-allow behavior.
+function decideWithoutKnownRole(role, relative) {
+  if (relative.toLowerCase() === CAP_FILE_RELATIVE) {
+    return {
+      ok: false,
+      reason: `role-guard: '${relative}' is the concurrency cap file; writes are denied when HARNESS_ROLE is unset or unrecognized ('${role ?? ""}') — cap 파일은 역할 미설정이면 거부 (판정 2125 §4-5); adjust the cap via the control-room override file (policy §4.11)`,
+    };
+  }
+  return {
+    ok: true,
+    warn: true,
+    reason: `role-guard: HARNESS_ROLE unset or unrecognized ('${role ?? ""}') — no role restriction applied for '${relative}'`,
+  };
+}
+
 export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return { ok: false, reason: "role-guard: no file path provided" };
@@ -75,17 +96,19 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
 
   const { relative, insideRepo } = normalizeToRepoRelative(filePath, root);
   if (!insideRepo) {
-    return { ok: true, reason: `role-guard: '${filePath}' is outside the repo root; not regulated` };
-  }
-
-  if (!role || !KNOWN_ROLES.includes(role)) {
     return {
       ok: true,
-      warn: true,
-      reason: `role-guard: HARNESS_ROLE unset or unrecognized ('${role ?? ""}') — no role restriction applied for '${relative}'`,
+      reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
     };
   }
 
+  if (!role || !KNOWN_ROLES.includes(role)) {
+    return decideWithoutKnownRole(role, relative);
+  }
+  return decideForKnownRole(role, relative);
+}
+
+function decideForKnownRole(role, relative) {
   const isTaskFile = TASK_FILE_RE.test(relative);
   const isReviewFile = relative.toLowerCase() === ".harness/review.md";
   const isVerifyFile = relative.toLowerCase() === ".harness/verify.md";
@@ -93,13 +116,17 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
   if (role === "PM") {
     return {
       ok: false,
-      reason: "role-guard: PM may not write inside the repo; PM lane = control room",
+      reason:
+        "role-guard: PM may not write inside the repo; PM lane = control room",
     };
   }
 
   if (role === "ORCH") {
     if (isTaskFile) {
-      return { ok: true, reason: `role-guard: ORCH may drop task file '${relative}'` };
+      return {
+        ok: true,
+        reason: `role-guard: ORCH may drop task file '${relative}'`,
+      };
     }
     return {
       ok: false,
@@ -114,26 +141,37 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
         reason: `role-guard: CODER may not write '${relative}' (owned by another role or ORCH)`,
       };
     }
-    return { ok: true, reason: `role-guard: CODER write allowed for '${relative}'` };
+    return {
+      ok: true,
+      reason: `role-guard: CODER write allowed for '${relative}'`,
+    };
   }
 
   if (role === "REVIEW") {
     if (isReviewFile) {
       return { ok: true, reason: `role-guard: REVIEW may write '${relative}'` };
     }
-    return { ok: false, reason: `role-guard: REVIEW may only write .harness/review.md, not '${relative}'` };
+    return {
+      ok: false,
+      reason: `role-guard: REVIEW may only write .harness/review.md, not '${relative}'`,
+    };
   }
 
   // role === "VERIFY"
   if (isVerifyFile) {
     return { ok: true, reason: `role-guard: VERIFY may write '${relative}'` };
   }
-  return { ok: false, reason: `role-guard: VERIFY may only write .harness/verify.md, not '${relative}'` };
+  return {
+    ok: false,
+    reason: `role-guard: VERIFY may only write .harness/verify.md, not '${relative}'`,
+  };
 }
 
-const invokedDirectly = process.argv[1] && process.argv[1].replace(/\\/g, "/").endsWith("scripts/check/role-guard.mjs");
+const invokedDirectly =
+  process.argv[1] &&
+  process.argv[1].replace(/\\/g, "/").endsWith("scripts/check/role-guard.mjs");
 if (invokedDirectly) {
-  let raw = "";
+  let raw;
   try {
     raw = readFileSync(0, "utf8");
   } catch {
@@ -159,7 +197,12 @@ if (invokedDirectly) {
     process.exit(0);
   }
 
-  const result = checkRoleWrite({ role: process.env.HARNESS_ROLE, filePath, repoRoot: repoRoot(), toolInput });
+  const result = checkRoleWrite({
+    role: process.env.HARNESS_ROLE,
+    filePath,
+    repoRoot: repoRoot(),
+    toolInput,
+  });
   if (result.warn) {
     console.error(result.reason);
   }
