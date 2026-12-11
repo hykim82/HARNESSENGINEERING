@@ -1430,6 +1430,21 @@ export const ENFORCEMENT_CHECK_FILES = [
   "retirement-auto-author-core.test.mjs",
   "hyk412-never-consumed-retire-core.mjs",
   "hyk412-never-consumed-retire-core.test.mjs",
+  // HYK-419-autoauthor-shadow-4 (2R-3): retirement-auto-author-shadow-cli.mjs
+  // gained two more static imports in 2R (HYK-419-autoauthor-shadow-2) --
+  // header-task-id-shared.mjs (정본 task_id 해석기, imports reject-streak.mjs,
+  // 이미 설치됨) and retirement-record-writer.mjs (표지 뒤 작성기, 소스는 node
+  // 내장만 import · 짝 시험이 retirement-record-core.mjs 를 import 하며 그것도
+  // 이미 설치됨) -- and neither was
+  // in this list, so the installed CLI died with ERR_MODULE_NOT_FOUND (실측:
+  // install-copylist-closure 닫힘 칸 + install-net-closure 의 설치 실행 칸).
+  // 둘 다 .test.mjs 짝이 있어 이 목록의 규약대로 짝으로 편입했다. CLI 의 또 다른
+  // 새 import 인 pm-guard.mjs 는 이 목록이 아니라 installPmGuard 의 치환 경로로
+  // 깔린다(위 closure 시험의 EXEMPT_FROM_CLOSURE) -- 여기에 넣지 않는다.
+  "header-task-id-shared.mjs",
+  "header-task-id-shared.test.mjs",
+  "retirement-record-writer.mjs",
+  "retirement-record-writer.test.mjs",
 ];
 
 // HYK-209-install-closure-1 §2 ⓑ.2 (coder.md 표): the install-net-closure

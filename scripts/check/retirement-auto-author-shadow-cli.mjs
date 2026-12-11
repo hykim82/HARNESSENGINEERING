@@ -41,6 +41,12 @@ import { recheckBlockReasonForAutoAuthorShadow } from "./retirement-block-reason
 import { __probeFindArchivedRoundMeta } from "./dispatch-gate-decision.mjs";
 import { resolveHeaderTaskId } from "./header-task-id-shared.mjs";
 import { writeRetirementRecord } from "./retirement-record-writer.mjs";
+// HYK-419-autoauthor-shadow-4: 표지 기본 경로의 «관제실 루트» 는 글자로 적지
+// 않고 pm-guard.mjs 의 CONTROL_ROOM_ROOT(설치기가 대상마다 한 줄을 바꿔 쓰는
+// 상수 · install.mjs substitutePmGuardControlRoom)에서 파생한다. pm-guard.mjs
+// 는 설치 복사 목록이 아니라 설치기의 별도 치환 경로(installPmGuard)로 깔리는
+// 형제다(install-copylist-closure.test.mjs EXEMPT_FROM_CLOSURE).
+import { CONTROL_ROOM_ROOT } from "./pm-guard.mjs";
 
 // HYK-412 1R -- 이 CLI는 relay-handshake.mjs가 `env`를 명시로 넘기지 않고
 // 스폰하는데(부모 환경을 상속), 그 환경변수(ADMISSION_LEDGER_PATH/
@@ -341,8 +347,7 @@ function formatWouldAuthorSuffix(recheck) {
 // 그것도 없으면 관제실 아래 기본 경로다. ⛔이 파일을 만드는 코드는 이 저장소에
 // 없다(기본 꺼짐) -- 켜기는 책임자 «예» 뒤에 사람이 한다.
 export const RETIRE_AUTHOR_WRITE_FLAG_ENV = "RETIRE_AUTHOR_WRITE_FLAG_PATH";
-export const RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH =
-  "D:/문서관리/하네스-관제실/retire-author-write.flag";
+export const RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH = `${CONTROL_ROOM_ROOT}/retire-author-write.flag`;
 
 export function resolveRetireAuthorWriteFlagPath(env = process.env) {
   const fromEnv = env?.[RETIRE_AUTHOR_WRITE_FLAG_ENV];

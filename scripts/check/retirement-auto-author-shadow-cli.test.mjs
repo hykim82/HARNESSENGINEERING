@@ -20,6 +20,7 @@ import {
 import { checkRetirementRecord } from "./retirement-record-core.mjs";
 import { confirmRetirementBlockReason } from "./retirement-block-reason-shared.mjs";
 import { autoCompleteAdmission } from "./admission-completion-adapter.mjs";
+import { CONTROL_ROOM_ROOT } from "./pm-guard.mjs";
 
 const CHECK_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(CHECK_DIR, "retirement-auto-author-shadow-cli.mjs");
@@ -1164,17 +1165,14 @@ test("HYK-419-as2 ⓑ CLI 서브프로세스: --at= 은 위치 인자 어디에 
 });
 
 test("HYK-419-as2 ⓓ 표지 경로 해석: 기본 경로 문자열 · env 주입 · 빈 env 는 기본으로", () => {
-  assert.equal(
-    RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH,
-    "D:/문서관리/하네스-관제실/retire-author-write.flag",
-  );
-  assert.equal(
-    resolveRetireAuthorWriteFlagPath({}),
-    "D:/문서관리/하네스-관제실/retire-author-write.flag",
-  );
+  // HYK-419-autoauthor-shadow-4: 기대값 = pm-guard CONTROL_ROOM_ROOT 상수 +
+  // 손으로 적은 잎 이름(프로덕션 함수로 만들지 않는다). 관제실 경로 글자 0.
+  const expectedDefault = `${CONTROL_ROOM_ROOT}/retire-author-write.flag`;
+  assert.equal(RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH, expectedDefault);
+  assert.equal(resolveRetireAuthorWriteFlagPath({}), expectedDefault);
   assert.equal(
     resolveRetireAuthorWriteFlagPath({ RETIRE_AUTHOR_WRITE_FLAG_PATH: "" }),
-    "D:/문서관리/하네스-관제실/retire-author-write.flag",
+    expectedDefault,
   );
   assert.equal(
     resolveRetireAuthorWriteFlagPath({
