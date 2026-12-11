@@ -470,6 +470,10 @@ function collectShadowRecheckCodes({
 }) {
   const confirmedCodes = [];
   const unreachableCodes = [];
+  // HYK-419-autoauthor-shadow-2: 실제 작성(표지 뒤)이 같은 증거 경로를 그대로
+  // 기록에 실을 수 있게, 후보 레코드를 만들 때 쓴 evidenceReceiptPath 를 코드별로
+  // 모아 둔다(재확인 판정에는 아무 영향이 없다 -- 읽기 전용 부산물).
+  const evidenceReceiptPaths = {};
   for (const code of Object.values(RETIREMENT_BLOCK_REASON)) {
     if (code === RETIREMENT_BLOCK_REASON.RUNNER_GREEN_UNREACHABLE_AT_HEAD) {
       if (MECHANICALLY_CONFIRMABLE_BLOCK_REASONS.has(code)) {
@@ -494,18 +498,46 @@ function collectShadowRecheckCodes({
       ledgerPath,
     );
     if (confirmed === true) confirmedCodes.push(code);
+    if (record.evidenceReceiptPath !== undefined) {
+      evidenceReceiptPaths[code] = record.evidenceReceiptPath;
+    }
   }
-  return { confirmedCodes, unreachableCodes };
+  return { confirmedCodes, unreachableCodes, evidenceReceiptPaths };
+}
+
+// HYK-419-autoauthor-shadow-2 (판정 1520 §2 · P2-1): dropped_at 출처를 «정본
+// 퇴역 재확인»과 같게 하려는 주입 자리. 호출자(그림자 CLI)가 정본 함수
+// (dispatch-gate-decision.mjs 의 findArchivedRoundMeta -- task_id 일치 라운드
+// 아카이브 사본 + 주석·따옴표 마스킹)를 그대로 넘기면 이 함수는 그 값만 쓴다.
+// ★이 파일은 그 정본 모듈을 import 하지 않는다(위 헤더의 zero-heavy-import
+// 원칙 · dispatch-gate-decision.mjs 가 이 파일을 import 하므로 순환도 된다) --
+// 그래서 «복사»가 아니라 «주입»이다. 값이 없거나(정본이 사본을 못 찾음) 던지면
+// null(= dropped_at 없음 -> DONE_PREDATES_DROPPED_AT 재확인은 false, 정본과
+// 같은 결과).
+function resolveDroppedAtViaResolver(droppedAtResolver, ctx) {
+  try {
+    const value = droppedAtResolver(ctx);
+    return isNonEmptyString(value) ? value.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 // Never throws. role/harnessTaskLabel/harnessDir 는 호출자(그림자 CLI)가 이미
 // 가진 값, ledgerPath 는 그림자가 이미 resolve 한 값(없으면 null 로 넘겨도
 // 된다 -- AUTHOR_SEAT_LOST 재확인만 false 가 된다).
+// HYK-419-autoauthor-shadow-2: `droppedAtResolver`(선택)를 주면 dropped_at 을
+// 그 함수가 돌려주는 값으로만 쓴다(위 resolveDroppedAtViaResolver) -- 그림자
+// CLI 는 항상 정본 함수를 넘긴다. 안 주면 1R 의 옛 읽기(live `<role>-task.md`
+// 의 «유일한 한 줄»)로 남는다: 이 파일의 기존 시험 · 호출자 호환을 위한
+// 것이며 ★정본과 출처가 다르다(P2-1) -- 그림자 CLI 밖에서 이 경로로 판정을
+// 내리지 말 것.
 export function recheckBlockReasonForAutoAuthorShadow({
   role,
   harnessTaskLabel,
   harnessDir,
   ledgerPath,
+  droppedAtResolver,
 }) {
   try {
     if (
@@ -520,23 +552,35 @@ export function recheckBlockReasonForAutoAuthorShadow({
     if (resultText === null) {
       return shadowRecheckResult("none", false, SHADOW_RECHECK_VIA.NONE);
     }
-    const droppedAt = readSoleDroppedAt(
-      readTextOrNull(join(harnessDir, `${roleLower}-task.md`)),
-    );
-    const { confirmedCodes, unreachableCodes } = collectShadowRecheckCodes({
-      role,
-      harnessTaskLabel,
-      harnessDir,
-      ledgerPath,
-      resultText,
-      droppedAt,
-    });
+    const droppedAt =
+      typeof droppedAtResolver === "function"
+        ? resolveDroppedAtViaResolver(droppedAtResolver, {
+            role,
+            harnessTaskLabel,
+            harnessDir,
+          })
+        : readSoleDroppedAt(
+            readTextOrNull(join(harnessDir, `${roleLower}-task.md`)),
+          );
+    const { confirmedCodes, unreachableCodes, evidenceReceiptPaths } =
+      collectShadowRecheckCodes({
+        role,
+        harnessTaskLabel,
+        harnessDir,
+        ledgerPath,
+        resultText,
+        droppedAt,
+      });
     if (confirmedCodes.length === 1) {
       return shadowRecheckResult(
         confirmedCodes[0],
         true,
         SHADOW_RECHECK_VIA.CONFIRMED,
-        { confirmedCodes, unreachableCodes },
+        {
+          confirmedCodes,
+          unreachableCodes,
+          evidenceReceiptPath: evidenceReceiptPaths[confirmedCodes[0]],
+        },
       );
     }
     return shadowRecheckResult(

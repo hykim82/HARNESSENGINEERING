@@ -12,6 +12,14 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { buildShadowLine } from "./retirement-auto-author-shadow-cli.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import {
+  resolveRetireAuthorWriteFlagPath,
+  RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH,
+} from "./retirement-auto-author-shadow-cli.mjs";
+import { checkRetirementRecord } from "./retirement-record-core.mjs";
+import { confirmRetirementBlockReason } from "./retirement-block-reason-shared.mjs";
+import { autoCompleteAdmission } from "./admission-completion-adapter.mjs";
 
 const CHECK_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(CHECK_DIR, "retirement-auto-author-shadow-cli.mjs");
@@ -894,4 +902,582 @@ test("HYK-419-aas ⓑ 이 CLI 는 작성기를 import 하지도 부르지도 않
     "utf8",
   );
   assert.equal(quotedWriterRef.test(sharedSrc), false);
+});
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-2 (판정 1822 §4 · 1520 §2 · 0520 §4) -- 새 칸.
+// 기대 문자열은 전부 이 시험 안에 손으로 적은 값이다. 합성 폴더 · 합성 표지만.
+// ---------------------------------------------------------------------------
+
+const AS2_OTHER_LABEL = "HYK-419-OTHER-ROUND-1";
+const AS2_WRITER_RECORD_REL = "retirements/CODER-retire-r1.json";
+
+function as2WriteArchiveCopy(fx, text) {
+  writeFileSync(
+    join(fx.harnessDir, "rounds", "coder-task-r1.md"),
+    text,
+    "utf8",
+  );
+}
+
+function as2Line(fx, { successor = AAS_SUCCESSOR, ...rest } = {}) {
+  return withFixtureEnv(fx, () =>
+    buildShadowLine({
+      role: "coder",
+      taskId: AAS_LABEL,
+      harnessDir: fx.harnessDir,
+      doneAt: AAS_DONE_AT,
+      successorLabel: successor,
+      ...rest,
+    }),
+  );
+}
+
+function as2FlagFile(fx) {
+  const flagPath = join(fx.sideDir, "retire-author-write.flag");
+  writeFileSync(flagPath, "", "utf8");
+  return flagPath;
+}
+
+function as2Files(dir) {
+  return readdirSync(dir, { recursive: true }).map(String).sort();
+}
+
+test("HYK-419-as2 ⓒ 입력 B: dropped_at 줄이 live · 아카이브 사본 모두 «주석 표지 사이»에만 있으면 정본처럼 못 읽어 confirmed=false(1R 판은 true)", () => {
+  const fx = makeGateOpenFixture("as2-b");
+  try {
+    const task = `task_id: ${AAS_LABEL}\n<!--\ndropped_at: 2026-09-03 21:00 KST\n-->\n`;
+    as2WriteArchiveCopy(fx, task);
+    assert.equal(
+      gateOpenLine(fx, { resultText: AAS_DONE_OK, taskText: task }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓒ 입력 A: 아카이브 사본 dropped_at 19:00 · DONE 20:00 인데 live task 파일만 «다음 라운드»(내일 09:00)면 정본대로 19:00 을 읽어 confirmed=false(1R 판은 true)", () => {
+  const fx = makeGateOpenFixture("as2-a");
+  try {
+    as2WriteArchiveCopy(
+      fx,
+      `task_id: ${AAS_LABEL}\ndropped_at: 2026-09-03 19:00 KST\n`,
+    );
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: AAS_DONE_OK,
+        taskText: `task_id: HYK-419-NEXT-ROUND-1\ndropped_at: 2026-09-04 09:00 KST\n`,
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓒ 입력 C: live 결과 파일이 «다른 라벨»의 것이면(DONE 시각 파싱 불가여도) confirmed=false via=resultLabelMismatch(1R 판은 true)", () => {
+  const fx = makeGateOpenFixture("as2-c");
+  try {
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: `task_id: ${AS2_OTHER_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "resultLabelMismatch")}`,
+    );
+    // task_id 선언이 둘이면(어느 것이 맞는지 못 고른다) 마찬가지로 막는다.
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: `task_id: ${AAS_LABEL}\n\ntask_id: ${AS2_OTHER_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "resultLabelMismatch")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓒ 정상 입력은 그대로 true: 라벨이 맞는 결과 파일 · 아카이브 사본과 live 가 같은 dropped_at(21:00 > DONE 20:00)", () => {
+  const fx = makeGateOpenFixture("as2-normal");
+  try {
+    const task = `task_id: ${AAS_LABEL}\ndropped_at: 2026-09-03 21:00 KST\n`;
+    as2WriteArchiveCopy(fx, task);
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ 2026-09-03 20:00:00 KST\n`,
+        taskText: task,
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_PREDATES_DROPPED_AT", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓑ 관측 지점 꼬리: 지점이 없으면 닫힌 문 줄은 이 판 이전과 바이트가 같고, 지점이 있으면 끝에 at= gate= successor= 만 붙는다", () => {
+  const fx = makeGateOpenFixture("as2-point");
+  try {
+    assert.equal(as2Line(fx, { successor: null }), AAS_CLOSED_LINE);
+    assert.equal(
+      as2Line(fx, {
+        successor: null,
+        observationPoint: "BLOCKED_TERMINATION",
+      }),
+      `${AAS_CLOSED_LINE} at=BLOCKED_TERMINATION gate=SUCCESSOR_LABEL_MISSING successor=none(unknown-at-consume)`,
+    );
+    // 형식에 맞지 않는 지점 표지(소문자 · 공백)는 무시한다 -- 줄이 무변.
+    assert.equal(
+      as2Line(fx, { successor: null, observationPoint: "blocked x" }),
+      AAS_CLOSED_LINE,
+    );
+    // 문이 열린 줄: 앞부분 · would-author 꼬리 뒤에 지점 꼬리가 마지막에 붙는다.
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    assert.equal(
+      as2Line(fx, { observationPoint: "BLOCKED_TERMINATION" }),
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)} at=BLOCKED_TERMINATION gate=OPEN successor=given`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓑ 문이 닫힌 이유(gate=)가 줄에 보인다: 방금 admit 된 라운드는 TOO_RECENT · 조립 불가는 gate=n/a", () => {
+  const fx = makeGateOpenFixture("as2-gate");
+  try {
+    writeFileSync(
+      fx.ledgerPath,
+      JSON.stringify({
+        schema_version: "admission-ledger/v1",
+        epoch: "2026-01-01T00:00:00.000Z",
+        reservations: {
+          [AAS_LABEL]: {
+            status: "ACTIVE",
+            admitted_at: new Date().toISOString(),
+          },
+        },
+      }),
+      "utf8",
+    );
+    assert.equal(
+      as2Line(fx, { observationPoint: "BLOCKED_TERMINATION" }),
+      `${AAS_CLOSED_LINE} at=BLOCKED_TERMINATION gate=TOO_RECENT successor=given`,
+    );
+    rmSync(fx.ledgerPath, { force: true });
+    assert.equal(
+      as2Line(fx, { observationPoint: "BLOCKED_TERMINATION" }),
+      `retire-author-shadow: ASSEMBLE_FAILED reason=LEDGER_UNREADABLE label=${AAS_LABEL} (shadow -- 아무것도 차단하지 않음) at=BLOCKED_TERMINATION gate=n/a successor=given`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓑ CLI 서브프로세스: --at= 은 위치 인자 어디에 놓여도 떼어 내고, 없으면 인자 해석이 이전과 같다", () => {
+  const fx = makeGateOpenFixture("as2-argv");
+  try {
+    const run = (args) =>
+      spawnSync(process.execPath, [CLI_PATH, ...args], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ADMISSION_LEDGER_PATH: fx.ledgerPath,
+          DISPATCH_RECEIPT_PATH: fx.receiptPath,
+          RETIRE_AUTHOR_WRITE_FLAG_PATH: join(fx.sideDir, "no-such.flag"),
+        },
+      });
+    const trailing = run([
+      "coder",
+      AAS_LABEL,
+      fx.harnessDir,
+      AAS_DONE_AT,
+      "--at=BLOCKED_TERMINATION",
+    ]);
+    assert.equal(trailing.status, 0, `stderr: ${trailing.stderr}`);
+    assert.equal(
+      trailing.stdout,
+      `${AAS_CLOSED_LINE} at=BLOCKED_TERMINATION gate=SUCCESSOR_LABEL_MISSING successor=none(unknown-at-consume)\n`,
+    );
+    const leading = run([
+      "--at=BLOCKED_TERMINATION",
+      "coder",
+      AAS_LABEL,
+      fx.harnessDir,
+      AAS_DONE_AT,
+    ]);
+    assert.equal(leading.stdout, trailing.stdout);
+    const plain = run(["coder", AAS_LABEL, fx.harnessDir, AAS_DONE_AT]);
+    assert.equal(plain.stdout, `${AAS_CLOSED_LINE}\n`);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 표지 경로 해석: 기본 경로 문자열 · env 주입 · 빈 env 는 기본으로", () => {
+  assert.equal(
+    RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH,
+    "D:/문서관리/하네스-관제실/retire-author-write.flag",
+  );
+  assert.equal(
+    resolveRetireAuthorWriteFlagPath({}),
+    "D:/문서관리/하네스-관제실/retire-author-write.flag",
+  );
+  assert.equal(
+    resolveRetireAuthorWriteFlagPath({ RETIRE_AUTHOR_WRITE_FLAG_PATH: "" }),
+    "D:/문서관리/하네스-관제실/retire-author-write.flag",
+  );
+  assert.equal(
+    resolveRetireAuthorWriteFlagPath({
+      RETIRE_AUTHOR_WRITE_FLAG_PATH: "x/y.flag",
+    }),
+    "x/y.flag",
+  );
+});
+
+test("HYK-419-as2 ⓓ 표지 없음: 문이 열리고 재확인이 참이어도 작성 0 · 줄은 이 판 이전과 바이트가 같고 harnessDir 파일 목록도 그대로다", () => {
+  const fx = makeGateOpenFixture("as2-noflag");
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    const before = as2Files(fx.harnessDir);
+    const writes = [];
+    const line = as2Line(fx, {
+      writeFlagPath: join(fx.sideDir, "no-such.flag"),
+      writeRecordFn: (payload) => {
+        writes.push(payload);
+        return { ok: true, path: "x" };
+      },
+    });
+    assert.equal(
+      line,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.deepEqual(writes, [], "작성기를 부르지 않았다");
+    assert.deepEqual(as2Files(fx.harnessDir), before, "파일 상태 무변");
+    assert.equal(existsSync(join(fx.harnessDir, "retirements")), false);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 표지 있음 + 문 열림 + 재확인 참: 은퇴 기록 정확히 1건이 합성 폴더에 쓰이고 줄 끝에 wrote= 가 붙는다", () => {
+  const fx = makeGateOpenFixture("as2-write");
+  try {
+    const archiveText = `task_id: ${AAS_LABEL}\n`;
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    const line = as2Line(fx, { writeFlagPath: as2FlagFile(fx) });
+    assert.equal(
+      line,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)} wrote=${AS2_WRITER_RECORD_REL}`,
+    );
+    assert.deepEqual(readdirSync(join(fx.harnessDir, "retirements")), [
+      "CODER-retire-r1.json",
+    ]);
+    assert.deepEqual(
+      JSON.parse(
+        readFileSync(join(fx.harnessDir, AS2_WRITER_RECORD_REL), "utf8"),
+      ),
+      {
+        role: "CODER",
+        harnessTaskLabel: AAS_LABEL,
+        archivePath: "rounds/coder-task-r1.md",
+        archiveFingerprintClaimed: sha256Of(archiveText),
+        blockReasonCode: "DONE_TIMESTAMP_NOT_PARSEABLE",
+        successorLabel: AAS_SUCCESSOR,
+        recordedAt: AAS_DONE_AT,
+        evidence: {
+          source: "retirement-auto-author-shadow-cli",
+          gateState: "OPEN",
+          recheckVia: "confirmRetirementBlockReason",
+        },
+      },
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 표지가 있어도 작성 0: 재확인 거짓 · 사람 판단 사유 · 문 닫힘 · 결과 파일이 다른 라벨", () => {
+  const fx = makeGateOpenFixture("as2-noauthor");
+  try {
+    const flagPath = as2FlagFile(fx);
+    const calls = [];
+    const opts = {
+      writeFlagPath: flagPath,
+      writeRecordFn: (payload) => {
+        calls.push(payload);
+        return { ok: true, path: "x" };
+      },
+    };
+    const header = `task_id: ${AAS_LABEL}\n\n`;
+    // ① 재확인 거짓(DONE 시각이 정상)
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `${header}${AAS_DONE_OK}`,
+      "utf8",
+    );
+    assert.equal(
+      as2Line(fx, opts),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+    // ② 사람 판단 사유만 해당
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `${header}${AAS_DONE_OK}DONE_REWRITE_LOCKED TASK_CONTRACT_PROHIBITS_REPAIR\n`,
+      "utf8",
+    );
+    assert.equal(
+      as2Line(fx, opts),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+    // ③ 문 닫힘(후속 이름표 없음) -- 사실이 참이어도 작성 0
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `${header}>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    assert.equal(as2Line(fx, { ...opts, successor: null }), AAS_CLOSED_LINE);
+    // ④ 결과 파일이 다른 라벨
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AS2_OTHER_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    assert.equal(
+      as2Line(fx, opts),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "resultLabelMismatch")}`,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(existsSync(join(fx.harnessDir, "retirements")), false);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 작성기가 실패하면 줄에 write=FAILED(...) 한 줄만(개행 0) · 던져도 OBSERVATION_ERROR 한 줄로 흡수 -- 소비를 막지 않는다", () => {
+  const fx = makeGateOpenFixture("as2-writefail");
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    const line = as2Line(fx, {
+      writeFlagPath: as2FlagFile(fx),
+      writeRecordFn: () => ({ ok: false, reason: "disk\nfull" }),
+    });
+    assert.equal(
+      line,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)} write=FAILED(disk full)`,
+    );
+    assert.equal(line.includes("\n"), false);
+    // 작성기가 던져도(계약 위반) buildShadowLine 자신은 OBSERVATION_ERROR 한 줄로 흡수한다.
+    const thrown = as2Line(fx, {
+      writeFlagPath: as2FlagFile(fx),
+      writeRecordFn: () => {
+        throw new Error("boom");
+      },
+    });
+    assert.equal(
+      thrown,
+      `retire-author-shadow: OBSERVATION_ERROR reason=boom label=${AAS_LABEL} (shadow -- 아무것도 차단하지 않음)`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 거부 기록(CONSUMPTION_REFUSED_RUNNER_CONTRACT)으로 확인된 라운드는 evidenceReceiptPath 가 기록에 실리고, 그 기록의 사유가 live 파일로 정본 재확인에서 다시 참이다", () => {
+  const fx = makeGateOpenFixture("as2-refused-write");
+  try {
+    const resultText = `task_id: ${AAS_LABEL}\n\n${AAS_DONE_OK}`;
+    writeFileSync(join(fx.harnessDir, "coder.md"), resultText, "utf8");
+    writeRefusalFixture(fx, resultText);
+    assert.equal(
+      as2Line(fx, { writeFlagPath: as2FlagFile(fx) }),
+      `${AAS_HAND_PREFIX}${aasSuffix("CONSUMPTION_REFUSED_RUNNER_CONTRACT", true, AAS_VIA_CONFIRMED)} wrote=${AS2_WRITER_RECORD_REL}`,
+    );
+    const record = JSON.parse(
+      readFileSync(join(fx.harnessDir, AS2_WRITER_RECORD_REL), "utf8"),
+    );
+    assert.equal(record.blockReasonCode, "CONSUMPTION_REFUSED_RUNNER_CONTRACT");
+    assert.equal(
+      record.evidenceReceiptPath,
+      `receipts/coder-runner-contract-refused-${AAS_LABEL}.json`,
+    );
+    assert.equal(
+      confirmRetirementBlockReason(
+        record,
+        resultText,
+        undefined,
+        fx.harnessDir,
+        fx.ledgerPath,
+      ),
+      true,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ CLI 서브프로세스: env 로 주입한 표지가 있으면 기록이 쓰이고, 없는 경로를 주입하면 안 쓴다(기본 경로는 읽지 않는다)", () => {
+  const fx = makeGateOpenFixture("as2-cli-write");
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    const run = (flagPath) =>
+      spawnSync(
+        process.execPath,
+        [
+          CLI_PATH,
+          "coder",
+          AAS_LABEL,
+          fx.harnessDir,
+          AAS_DONE_AT,
+          AAS_SUCCESSOR,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ADMISSION_LEDGER_PATH: fx.ledgerPath,
+            DISPATCH_RECEIPT_PATH: fx.receiptPath,
+            RETIRE_AUTHOR_WRITE_FLAG_PATH: flagPath,
+          },
+        },
+      );
+    const off = run(join(fx.sideDir, "no-such.flag"));
+    assert.equal(off.status, 0, `stderr: ${off.stderr}`);
+    assert.equal(
+      off.stdout,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}\n`,
+    );
+    assert.equal(existsSync(join(fx.harnessDir, "retirements")), false);
+    const on = run(as2FlagFile(fx));
+    assert.equal(on.status, 0, `stderr: ${on.stderr}`);
+    assert.equal(
+      on.stdout,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)} wrote=${AS2_WRITER_RECORD_REL}\n`,
+    );
+    assert.equal(readdirSync(join(fx.harnessDir, "retirements")).length, 1);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 쓰인 기록은 «기록 자신의 주장»에 대해 정본 기록 검사(checkRetirementRecord)를 통과한다 -- 사유는 live 파일로 정본 재확인이 다시 참", () => {
+  const fx = makeGateOpenFixture("as2-recordcheck");
+  try {
+    const resultText = `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`;
+    writeFileSync(join(fx.harnessDir, "coder.md"), resultText, "utf8");
+    as2Line(fx, { writeFlagPath: as2FlagFile(fx) });
+    const record = JSON.parse(
+      readFileSync(join(fx.harnessDir, AS2_WRITER_RECORD_REL), "utf8"),
+    );
+    const archiveBytes = readFileSync(
+      join(fx.harnessDir, record.archivePath),
+      "utf8",
+    );
+    const verdict = checkRetirementRecord({
+      role: "CODER",
+      harnessTaskLabel: AAS_LABEL,
+      candidates: [
+        {
+          record,
+          archiveExists: true,
+          envelopeBindingValid: null,
+          archiveFingerprintMatches:
+            sha256Of(archiveBytes) === record.archiveFingerprintClaimed,
+          liveFingerprintMatches: null,
+          blockReasonConfirmed: confirmRetirementBlockReason(
+            record,
+            resultText,
+            undefined,
+            fx.harnessDir,
+            fx.ledgerPath,
+          ),
+        },
+      ],
+    });
+    assert.equal(verdict.state, "RETIRED", verdict.reason);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ KNOWN GAP(지금 거동을 고정): 쓰인 기록을 «실제 소비자»(admission-completion-adapter RETIREMENT_RELEASED)에 먹이면 거부된다 -- 문(결과 아카이브 없음)과 소비자(결과 아카이브 요구)가 서로 다른 아카이브를 가리킨다", () => {
+  const fx = makeGateOpenFixture("as2-consumer");
+  const savedLock = process.env.ADMISSION_LOCK_PATH;
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    writeFileSync(
+      fx.ledgerPath,
+      JSON.stringify({
+        schema_version: "admission-ledger/v1",
+        epoch: "2026-01-01T00:00:00.000Z",
+        reservations: {
+          [AAS_LABEL]: {
+            status: "ACTIVE",
+            role: "CODER",
+            admitted_at: "2026-01-01T00:00:00.000Z",
+            completed_at: null,
+            suspect_at: null,
+            flagged_unjudgeable_at: null,
+            source: "admission",
+          },
+        },
+      }),
+      "utf8",
+    );
+    as2Line(fx, { writeFlagPath: as2FlagFile(fx) });
+    assert.equal(
+      readdirSync(join(fx.harnessDir, "retirements")).length,
+      1,
+      "전제: 기록 1건이 쓰였다",
+    );
+    process.env.ADMISSION_LOCK_PATH = join(fx.sideDir, "ledger.lock");
+    const outcome = withFixtureEnv(fx, () =>
+      autoCompleteAdmission({
+        reservationId: AAS_LABEL,
+        reason: "RETIREMENT_RELEASED",
+        harnessDir: fx.harnessDir,
+        role: "CODER",
+      }),
+    );
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.reasonCode, "RETIREMENT_EVIDENCE_MISSING");
+    assert.match(
+      outcome.reason,
+      /이 가리키는 아카이브 사본\(\.harness\/rounds\/\)이 존재하지 않음/,
+    );
+    const ledger = JSON.parse(readFileSync(fx.ledgerPath, "utf8"));
+    assert.equal(ledger.reservations[AAS_LABEL].status, "ACTIVE");
+  } finally {
+    if (savedLock === undefined) delete process.env.ADMISSION_LOCK_PATH;
+    else process.env.ADMISSION_LOCK_PATH = savedLock;
+    cleanupGateOpenFixture(fx);
+  }
 });
