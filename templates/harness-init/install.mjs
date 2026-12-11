@@ -1261,6 +1261,15 @@ export const ENFORCEMENT_CHECK_FILES = [
   // (already listed below) and reads the copied enforce.yml.
   "ci-fail-annotate.mjs",
   "ci-fail-annotate.test.mjs",
+  // HYK-368-ci-skip-observe-1 (shadow): the skip observer imports
+  // ci-fail-annotate.mjs (listed just above) and reads the hand-written
+  // ci-legit-skips.json registry next to it; its paired test reads the same
+  // json. ambient-sweep-report.mjs (which calls the observer) is still NOT
+  // copied -- that stays the known gap named in
+  // install-copylist-closure.test.mjs.
+  "ci-skip-observe.mjs",
+  "ci-skip-observe.test.mjs",
+  "ci-legit-skips.json",
   // HYK-209-frame-repair-1 ⓐ': the closure check below found these THREE
   // pre-existing gaps -- review-gate.mjs imports envelope-archive.mjs and
   // review-approval-binding.mjs; relay-handshake.test.mjs imports

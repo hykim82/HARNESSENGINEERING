@@ -9,7 +9,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,5 +143,141 @@ test("ambient-sweep-report CLI: 합성 마커 1회를 spawnSync로 구동하면 
       `CLI exited ${res.status} -- stderr: ${res.stderr}`,
     );
     assert.match(res.stdout, /^::notice /);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-368-ci-skip-observe-1 (shadow wiring): the skip observer is called from
+// this script's CLI block AFTER the original report line. These cells pin that
+// (1) the original line's bytes and the exit code are exactly what they were
+// before, (2) the observer's notices follow it, (3) an unreadable log dir or a
+// missing observer module never changes the exit code. Expected values are
+// hand-written literals; the logs are synthetic mkdtemp files.
+// ---------------------------------------------------------------------------
+const SCRIPT_PATH = fileURLToPath(
+  new URL("./ambient-sweep-report.mjs", import.meta.url),
+);
+
+function currentHead() {
+  return execFileSync("git", ["rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+}
+
+function writeSkipLog(dir, name) {
+  const logDir = join(dir, "logs");
+  mkdirSync(logDir);
+  writeFileSync(
+    join(logDir, "full-runner-1.log"),
+    [
+      `\uFE63 ${name} (0.5ms) # SKIP`,
+      "\u2139 tests 1",
+      "\u2139 skipped 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return logDir;
+}
+
+test("HYK-368 결선: 성공 보고 줄은 바이트 그대로 첫 줄이고, 그 뒤에 관측 notice 가 오며, exit code 는 0 그대로", () => {
+  withMarkerDir((dir) => {
+    const head = currentHead();
+    const markerPath = writeMarker(dir, "m.json", {
+      files: 1,
+      duration_ms: 1,
+      head,
+      node: "v20.0.0",
+      full_ambient_sweep: "1",
+    });
+    const logDir = writeSkipLog(dir, "wiring unregistered cell");
+    const res = spawnSync(process.execPath, [SCRIPT_PATH, markerPath, logDir], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const lines = res.stdout.split("\n");
+    assert.equal(
+      lines[0],
+      `::notice title=ambient-sweep::ran 1 files in 0.0 s (HARNESS_FULL_AMBIENT_SWEEP=1 · head ${head.slice(0, 7)} · node v20.0.0)`,
+    );
+    assert.ok(
+      lines.includes(
+        "::notice title=ci-skip-observe unregistered::wiring unregistered cell",
+      ),
+      `observer notice missing: ${res.stdout}`,
+    );
+  });
+});
+
+test("HYK-368 결선: 실패 보고(마커 없음)도 줄 바이트와 exit code 1 이 그대로이고, 관측 notice 는 그 뒤에 붙는다 (rc 를 0 으로 바꾸지 않는다)", () => {
+  withMarkerDir((dir) => {
+    const markerPath = join(dir, "missing-marker.json");
+    const logDir = writeSkipLog(dir, "wiring cell on a red report");
+    const res = spawnSync(process.execPath, [SCRIPT_PATH, markerPath, logDir], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 1, `stderr: ${res.stderr}`);
+    const lines = res.stdout.split("\n");
+    assert.equal(
+      lines[0],
+      `::error title=ambient-sweep::marker not found at ${markerPath} -- the full ambient sweep did not run (or did not reach its own last assertion) in the npm test step above`,
+    );
+    assert.ok(
+      lines.includes(
+        "::notice title=ci-skip-observe unregistered::wiring cell on a red report",
+      ),
+    );
+  });
+});
+
+test("HYK-368 결선: 로그 디렉터리가 없어도 exit code 는 0 이고 '관측 불가' notice 가 보고 줄 바로 뒤에 온다", () => {
+  withMarkerDir((dir) => {
+    const head = currentHead();
+    const markerPath = writeMarker(dir, "m.json", {
+      files: 1,
+      duration_ms: 1,
+      head,
+      node: "v20.0.0",
+      full_ambient_sweep: "1",
+    });
+    const res = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, markerPath, join(dir, "no-logs")],
+      { encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const lines = res.stdout.split("\n");
+    assert.match(lines[0], /^::notice title=ambient-sweep::ran 1 files /);
+    assert.match(
+      lines[1],
+      /^::notice title=ci-skip-observe::OBSERVATION UNAVAILABLE -- runner log directory .*no-logs is missing or unreadable$/,
+    );
+  });
+});
+
+test("HYK-368 결선: 관측기 모듈이 아예 없어도(복사본만 단독) 보고 줄 · exit code 는 그대로 — 실패는 notice 1건", () => {
+  withMarkerDir((dir) => {
+    const head = currentHead();
+    const markerPath = writeMarker(dir, "m.json", {
+      files: 1,
+      duration_ms: 1,
+      head,
+      node: "v20.0.0",
+      full_ambient_sweep: "1",
+    });
+    const lonely = join(dir, "scripts", "check");
+    mkdirSync(lonely, { recursive: true });
+    const copy = join(lonely, "ambient-sweep-report.mjs");
+    copyFileSync(SCRIPT_PATH, copy);
+    const res = spawnSync(process.execPath, [copy, markerPath], {
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const lines = res.stdout.split("\n");
+    assert.match(lines[0], /^::notice title=ambient-sweep::ran 1 files /);
+    assert.match(
+      lines[1],
+      /^::notice title=ci-skip-observe::OBSERVATION UNAVAILABLE -- observer failed to load or run \(/,
+    );
   });
 });

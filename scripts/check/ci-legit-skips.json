@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "description": "HYK-368 slice 1 (shadow). CI-legitimate skip registry, HAND-WRITTEN. A skipped test cell whose name contains an entry's `name_contains` is 'registered'; any other skipped cell in the CI runner log is reported as NOT registered by scripts/check/ci-skip-observe.mjs (notice only -- the job result never changes in this slice). ONLY skips that the CI job structurally cannot avoid belong here (design E14): a Windows control-room path, the git-untracked .claude/settings.local.json, a git hook installed into .git/hooks, a second real checkout. NEVER register a skip caused by an executor the job guarantees with a fail-closed step (pwsh, gitleaks, POSIX sh): such a skip means the job's own guarantee broke, so it must show up as NOT registered. Adding an entry is a reviewed PR diff. HONEST LIMIT: this list was derived from reading the test sources and the workflow (scripts/check/skip-inventory-contract.test.mjs EXPECTATIONS, enforce.yml HYK-365 comment) -- the real CI skip set has not been measured yet; the first CI run with this observer is the first measurement, so an entry here may turn out to never fire (reported as registry-unseen) and a real legitimate skip may be missing (reported as NOT registered).",
+  "entries": [
+    {
+      "id": "control-room-dispatch-worker",
+      "name_contains": "실물: 현재 관제실 dispatch-worker.ps1이 있으면",
+      "file": "scripts/check/seat-proof-wrapper-shape.test.mjs",
+      "reason": "The case compares the live control-room dispatch-worker.ps1 (a Windows path D:\\문서관리\\하네스-관제실\\ on the maintainer's machine) against the canonical fingerprint; the ubuntu CI runner has no such path.",
+      "basis": "Structural: the path exists only on the maintainer's Windows machine and can never exist in a GitHub-hosted ubuntu checkout (enforce.yml HYK-365 3R comment: 'a Windows-only control-room script path')."
+    },
+    {
+      "id": "settings-local-guard-47",
+      "name_contains": "(47) real-repo regression guard",
+      "file": "scripts/check/selfcheck-inventory.test.mjs",
+      "reason": "Needs the git-untracked .claude/settings.local.json of the real repo, which a CI checkout does not contain.",
+      "basis": "Structural: .claude/settings.local.json is untracked by design, so a fresh actions/checkout never has it (enforce.yml HYK-365 3R comment: '2 checks on the untracked .claude/settings.local.json')."
+    },
+    {
+      "id": "settings-local-guard-58",
+      "name_contains": "(58) real-repo regression guard",
+      "file": "scripts/check/selfcheck-inventory.test.mjs",
+      "reason": "Needs the git-untracked .claude/settings.local.json plus the user-level settings.json of the real machine, which a CI runner does not have.",
+      "basis": "Structural: same untracked file as (47) above; additionally reads a user-level settings file that only exists on a developer machine."
+    },
+    {
+      "id": "installed-hooks-existence",
+      "name_contains": "installed .git/hooks/* also exist with a sane size",
+      "file": "scripts/check/nc-githook-install.test.mjs",
+      "reason": "Checks the git hooks INSTALLED into this checkout's .git/hooks; a CI checkout has none installed.",
+      "basis": "Structural by reading enforce.yml: no step installs hooks into the checkout's .git/hooks (the hook-sync-check smoke step installs into a mktemp dir only). Not yet measured on a real CI run."
+    },
+    {
+      "id": "installed-hooks-same-modules",
+      "name_contains": "the INSTALLED copies (when present) reference the same modules as the tracked mirror",
+      "file": "scripts/check/nc-githook-install.test.mjs",
+      "reason": "Compares the installed .git/hooks copies with the tracked mirror; skipped when no hooks are installed.",
+      "basis": "Structural by reading enforce.yml: same reason as installed-hooks-existence. Not yet measured on a real CI run."
+    },
+    {
+      "id": "installed-hooks-second-checkout",
+      "name_contains": "the same location-dependent mechanism reproduces against this machine's two REAL checkouts",
+      "file": "scripts/check/nc-githook-install.test.mjs",
+      "reason": "Needs a second real checkout of the repo on the same machine plus installed hooks; a CI runner has exactly one checkout and no installed hooks.",
+      "basis": "Structural: a GitHub-hosted job has a single checkout; additionally gated on installed hooks (skip-inventory-contract.test.mjs expectSkippedWhenHooksAbsent)."
+    },
+    {
+      "id": "installed-precommit-gitleaks-copy",
+      "name_contains": "the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
+      "file": "scripts/check/nc-gitleaks.test.mjs",
+      "reason": "Inspects the pre-commit hook INSTALLED into .git/hooks; a CI checkout has none installed. (This is the installed-copy case, not the gitleaks-executor cases, which are NOT registered.)",
+      "basis": "Structural by reading enforce.yml: no step installs hooks into .git/hooks. The gitleaks executor itself is installed by a fail-closed step, so the three gitleaks attack/gap cases are deliberately absent from this registry. Not yet measured on a real CI run."
+    }
+  ]
+}
