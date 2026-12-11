@@ -577,11 +577,12 @@ test("CLI: --script 인자 누락 -> exit 2", () => {
 });
 
 test("CLI: 존재하지 않는 --script 파일 -> exit 2 (fail-closed)", () => {
-  const result = runCli([
-    "--script",
-    join(tmpdir(), "no-such-file-hyk323.ps1"),
-  ]);
-  assert.equal(result.status, 2);
+  // HYK-510: 공용 os.tmpdir() 바로 아래 고정 이름 대신, 이 시험이 mkdtemp 로 만든
+  // 합성 폴더 안의 없는 파일을 --script 로 준다.
+  withFixtureDir((dir) => {
+    const result = runCli(["--script", join(dir, "no-such-file-hyk323.ps1")]);
+    assert.equal(result.status, 2);
+  });
 });
 
 test("CLI: 존재하지 않는 --canonical 파일 -> WRAPPER_CHANGED: YES reason=CANONICAL_FILE_UNREADABLE + exit 2 (fail-closed)", () => {

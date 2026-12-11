@@ -395,6 +395,132 @@ test("admission-sweep-ledger/lock을 둘 다 안 주면: sweep 세그먼트도 l
 // 돌아 ran:true를 남긴다 -- 세 갈래(미설정/ledger만/ledger+lock)가 서로
 // 다른 값으로 구별된다는 것을 이 시험 파일 안에서 값으로 완결한다.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// HYK-320-wake-hold-reason-1 -- 주기 실행(watch-run.mjs) 경로의 영수증에도
+// «보낸 결과 또는 보류 사유(status)» · ORCH 후보 수 · 후보 pane key 앞 8자가
+// 남는다(기록만 -- 전송 거동은 위 기존 칸이 그대로 잠근다). 기대값은 전부
+// 이 안에 손으로 적은 값 · 실제 orca 호출 0(가짜 exec 시험 seam) · 저장소
+// 루트 대신 합성 임시 폴더를 --repo-root 로 쓴다.
+// ---------------------------------------------------------------------------
+const HYK320_TAB_A = "aaaa1111-0000-4000-8000-00000000000a";
+const HYK320_LEAF_A = "bbbb2222-0000-4000-8000-00000000000b";
+const HYK320_PANE_B =
+  "cccc3333-0000-4000-8000-00000000000c:dddd4444-0000-4000-8000-00000000000d";
+
+function hyk320Terminals(count) {
+  const all = [
+    {
+      handle: "term_hyk320_a",
+      worktreePath: MAIN_REPO_PATH,
+      ptyId: "pty-a",
+      tabId: HYK320_TAB_A,
+      leafId: HYK320_LEAF_A,
+    },
+    {
+      handle: "term_hyk320_b",
+      worktreePath: MAIN_REPO_PATH,
+      ptyId: "pty-b",
+      paneKey: HYK320_PANE_B,
+    },
+  ];
+  return JSON.stringify(all.slice(0, count));
+}
+
+function runHyk320WatchRunWake(prefix, terminalListJson) {
+  const watchDir = tmpDir(prefix);
+  const repoRoot = tmpDir(`${prefix}root-`);
+  try {
+    writeFileSync(join(watchDir, "watch.log"), sustainedWatchLogText(), "utf8");
+    const ledgerPath = join(watchDir, "ledger.json");
+    writeFileSync(ledgerPath, ledgerWithOneActive(), "utf8");
+    const wakeLogPath = join(watchDir, "wake-receipts.jsonl");
+    const fakeExecLog = join(watchDir, "fake-exec.jsonl");
+    const r = runWatchRun([
+      "--repo-root",
+      repoRoot,
+      "--watch-dir",
+      watchDir,
+      "--no-reach",
+      "--no-partial-count",
+      "--admission-sweep-ledger",
+      ledgerPath,
+      "--wake",
+      "--wake-state",
+      join(watchDir, "wake-state.json"),
+      "--wake-log",
+      wakeLogPath,
+      "--wake-live",
+      "--wake-fake-exec-log",
+      fakeExecLog,
+      "--wake-fake-terminal-list-json",
+      terminalListJson,
+    ]);
+    return {
+      r,
+      receipts: readJsonl(wakeLogPath),
+      execCalls: readJsonl(fakeExecLog),
+      line: lastWatchLogLine(watchDir),
+    };
+  } finally {
+    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(repoRoot, { recursive: true, force: true });
+  }
+}
+
+test("HYK-320 주기 실행 영수증: 후보 1개로 보냄 -> status=SENT · candidateCount=1 · 앞 8자 [aaaa1111] · 전송 3호출 (1/1)", () => {
+  const { r, receipts, execCalls, line } = runHyk320WatchRunWake(
+    "hyk320-always-sent-",
+    hyk320Terminals(1),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(parseWakeTokens(line).sent, "true");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].verdict, "WAKE");
+  assert.equal(receipts[0].sent, true);
+  assert.equal(receipts[0].status, "SENT");
+  assert.equal(receipts[0].candidateCount, 1);
+  assert.deepEqual(receipts[0].candidatePaneKeyPrefixes, ["aaaa1111"]);
+  // 거동 같음: 조회 -> 텍스트 -> 제출.
+  assert.equal(execCalls.length, 3);
+  assert.deepEqual(execCalls[0].argv, ["terminal", "list", "--json"]);
+  assert.equal(execCalls[1].argv[3], "term_hyk320_a");
+  assert.equal(execCalls[2].argv.includes("--enter"), true);
+});
+
+test("HYK-320 주기 실행 영수증: 후보 2개로 보류 -> status=LIVE_HANDLE_AMBIGUOUS · candidateCount=2 · 앞 8자 [aaaa1111, cccc3333] · 전송 호출은 조회 1건뿐 (1/1)", () => {
+  const { r, receipts, execCalls, line } = runHyk320WatchRunWake(
+    "hyk320-always-cand2-",
+    hyk320Terminals(2),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(parseWakeTokens(line).verdict, "WAKE");
+  assert.equal(parseWakeTokens(line).sent, "false");
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].sent, false);
+  assert.equal(receipts[0].status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(receipts[0].candidateCount, 2);
+  assert.deepEqual(receipts[0].candidatePaneKeyPrefixes, [
+    "aaaa1111",
+    "cccc3333",
+  ]);
+  // 거동 같음(보류 경우에도 보내지 않는다).
+  assert.equal(execCalls.length, 1);
+  assert.deepEqual(execCalls[0].argv, ["terminal", "list", "--json"]);
+});
+
+test("HYK-320 주기 실행 영수증: 후보 0개로 보류 -> status=LIVE_HANDLE_AMBIGUOUS · candidateCount=0 · 앞 8자 [] (1/1)", () => {
+  const { receipts, execCalls } = runHyk320WatchRunWake(
+    "hyk320-always-cand0-",
+    hyk320Terminals(0),
+  );
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].sent, false);
+  assert.equal(receipts[0].status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(receipts[0].candidateCount, 0);
+  assert.deepEqual(receipts[0].candidatePaneKeyPrefixes, []);
+  assert.equal(execCalls.length, 1);
+});
+
 test("admission-sweep-ledger + admission-sweep-lock을 둘 다 주면: sweep이 실제로 돌아 last-run.json에 ran:true가 찍힌다(세 갈래 중 정상 실행) (1/1)", () => {
   const watchDir = tmpDir("hyk481-sweep-full-config-");
   try {

@@ -1,4 +1,6 @@
 {
   "schema_version": "concurrency-cap/v1",
-  "global_hard_cap": 2
+  "global_hard_cap": 2,
+  "override_ceiling": 3,
+  "override_max_hours": 12
 }

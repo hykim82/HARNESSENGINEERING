@@ -27,6 +27,40 @@ function repoRoot() {
   }).trim();
 }
 const ROOT = repoRoot();
+
+// HYK-510: runWatchOnce 에 실제 저장소(ROOT)를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(join(tmpdir(), "hyk510-watch-run-root-"));
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const preStatus = execFileSync("git", ["status", "--porcelain"], {
   cwd: ROOT,
   encoding: "utf8",
@@ -49,7 +83,7 @@ test("happy path: PROGRESSING run appends one log line and writes an alive recor
   try {
     const renameCalls = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -78,7 +112,7 @@ test("§3-e no-alert-on-false-positive: STALLED verdict produces only one log li
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => stalledExec(),
@@ -95,7 +129,7 @@ test("runner failure (spawn itself fails) is distinguished from a detector-repor
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => {
@@ -119,7 +153,7 @@ test("detector exit code (execFileSync-style thrown error with .status) is captu
     err.status = 2;
     err.stdout = JSON.stringify({ verdict: "STALLED", reasonCode: "X" });
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => {
@@ -151,7 +185,7 @@ test("HYK-467: 감지기가 비정상 종료(exit!=0)하면서 stdout이 파싱 
     err.status = 1;
     err.stdout = ""; // 감지기가 크래시해 stdout이 비었다 -- 실물 실패 모양.
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => {
@@ -192,7 +226,7 @@ test("HYK-467 회귀: 감지기가 exit 0(정상)이지만 stdout이 파싱 불�
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => "",
@@ -212,7 +246,7 @@ test("HYK-467 대조(회귀 0): 감지기가 정상 종료 + 유효 JSON을 내�
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -235,7 +269,7 @@ test("log rotation: a log pre-seeded at MAX_LOG_LINES stays capped after one mor
       ) + "\n";
     fs.writeFileSync(logPath, seeded, "utf8");
     const last = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -273,7 +307,7 @@ test("HYK-228 5R regression: readFn:null on an existing on-disk log is NOT defau
     const logPath = join(watchDir, "watch.log");
     fs.writeFileSync(logPath, "old-line\n", "utf8");
     const last = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -327,7 +361,7 @@ test("HYK-185-seat-idle-1: seatIdle fields from detector stdout are logged with 
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -362,7 +396,7 @@ test("HYK-185-startcheck-wire: dispatchStart fields from detector stdout are log
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -400,7 +434,7 @@ test("HYK-185-unconsumed-1: unconsumed fields from detector stdout are logged wi
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -439,7 +473,7 @@ test("HYK-265-observe-split-1: seatLiveness COLLECTION_FAILED with observationRe
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -470,7 +504,7 @@ test("HYK-265-observe-split-1: unconsumed COLLECTION_FAILED with reason only (no
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -503,7 +537,7 @@ test("HYK-185-unconsumed-1: missing unconsumed field in detector stdout logs unc
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -642,7 +676,7 @@ test("HYK-210-human-log-1: runWatchOnce with a synthetic multi-seat detector std
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -705,7 +739,7 @@ test("HYK-421 1R ⑵: runWatchOnce -- detector stdout의 seatLiveness.liveDispat
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>
@@ -738,7 +772,7 @@ test("HYK-421 1R ⑵: detector stdout에 liveDispatchJudgedCount 필드가 아�
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () =>

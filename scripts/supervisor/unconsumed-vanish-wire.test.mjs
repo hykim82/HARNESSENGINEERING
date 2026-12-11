@@ -21,15 +21,43 @@ import assert from "node:assert/strict";
 import fs, { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
 import { runWatchOnce, computeVanishedUnconsumedPaths } from "./watch-run.mjs";
 
-function repoRoot() {
-  return execFileSync("git", ["rev-parse", "--show-toplevel"], {
-    encoding: "utf8",
-  }).trim();
-}
-const ROOT = repoRoot();
+// HYK-510: runWatchOnce 에 실제 저장소 루트를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(
+  join(tmpdir(), "hyk510-unconsumed-vanish-root-"),
+);
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const NOW_MS = Date.parse("2026-08-24T00:00:00+09:00");
 
 function tmpWatchDir() {
@@ -134,7 +162,7 @@ test("HYK-341: 직전 tick에 SUSPECTED_UNCONSUMED였던 워크트리가 다음 
   fs.mkdirSync(fakePath, { recursive: true }); // tick1 시점엔 "존재"해야 한다.
   try {
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => suspectedExec([fakePath]),
@@ -145,7 +173,7 @@ test("HYK-341: 직전 tick에 SUSPECTED_UNCONSUMED였던 워크트리가 다음 
 
     // tick2: 이 경로가 이제 없다(existsFn 주입으로 결정적 재현).
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 60_000,
       execFn: () => consumedExec(),
@@ -176,13 +204,13 @@ test("HYK-341 오탐0: 애초에 SUSPECTED였던 적 없는(정상 CONSUMED) 워
   fs.mkdirSync(fakePath, { recursive: true });
   try {
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
     });
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 60_000,
       execFn: () => consumedExec(),
@@ -208,13 +236,13 @@ test("HYK-341 상시발화 금지: 한 번 VANISHED_UNRESOLVED가 찍힌 다음 
   fs.mkdirSync(fakePath, { recursive: true });
   try {
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => suspectedExec([fakePath]),
     });
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 60_000,
       execFn: () => consumedExec(),
@@ -223,7 +251,7 @@ test("HYK-341 상시발화 금지: 한 번 VANISHED_UNRESOLVED가 찍힌 다음 
     assert.match(lastLine(watchDir), /VANISHED_UNRESOLVED/);
 
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 120_000,
       execFn: () => consumedExec(),
@@ -248,13 +276,13 @@ test("HYK-341 §4 요구6: VANISHED_UNRESOLVED가 기존 reach 축을 통해 통
   fs.mkdirSync(fakePath, { recursive: true });
   try {
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => suspectedExec([fakePath]),
     });
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 60_000,
       execFn: () => consumedExec(),
@@ -292,7 +320,7 @@ test("HYK-341 2R P1-2: 상태 파일이 파손(JSON 파싱 불가)돼 있으면 
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -320,7 +348,7 @@ test("HYK-341 2R P1-2: 상태 파일이 파싱은 되지만 형식 위반(suspec
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -337,7 +365,7 @@ test("HYK-341 2R P1-2 대조군: 상태 파일이 아예 없음(첫 tick, 정상
   const watchDir = tmpWatchDir();
   try {
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -360,7 +388,7 @@ test("HYK-341 2R P1-2: 상태 파일 쓰기(write) 자체가 실패해도 -- 조
       return fs.writeFileSync(p, ...rest);
     };
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -385,7 +413,7 @@ test("HYK-341 2R P1-2: 상태 파일 파손이 reach 축(badStatuses)을 통해 
       "utf8",
     );
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -418,7 +446,7 @@ test("HYK-341 3R P1-2: 검토자 probe 재현 -- suspectedPaths=[42](비문자 �
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -442,7 +470,7 @@ test("HYK-341 3R P1-2: suspectedPaths에 문자열과 비문자가 섞여 있어
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -465,7 +493,7 @@ test("HYK-341 3R P1-2 대조군: suspectedPaths=[](빈 배열, 의심 대상이 
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),
@@ -491,7 +519,7 @@ test("HYK-341 3R P1-2 회귀: 전부 유효한 문자열인 suspectedPaths는 �
       "utf8",
     );
     const line = lastLineAfterRun(watchDir, {
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => consumedExec(),

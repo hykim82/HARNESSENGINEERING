@@ -33,6 +33,42 @@ function repoRoot() {
   }).trim();
 }
 const ROOT = repoRoot();
+
+// HYK-510: runWatchOnce 에 실제 저장소(ROOT)를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(
+  join(tmpdir(), "hyk510-mem-reopen-root-"),
+);
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const preStatus = execFileSync("git", ["status", "--porcelain"], {
   cwd: ROOT,
   encoding: "utf8",
@@ -129,7 +165,7 @@ test("⑴ RED 먼저(수리 뒤 확인): 닫힘 + 문턱+여유 이상 2표본 -
     const { fn: sampleFn, calls } = makeSampleFn([3300, 3300]);
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -176,7 +212,7 @@ test("⑵ 한 표본만 미달(3,300·3,100, 문턱 3,000+여유 200=3,200줄) -
     const { fn: sampleFn, calls } = makeSampleFn([3300, 3100]);
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -207,7 +243,7 @@ test("⑶ 같은 closed_at으로 두 tick -> escalation은 1건만(dedupe) (1/1)
     const callOnce = () => {
       const { fn } = makeSampleFn([3300, 3300]);
       return runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         now: NOW_MS,
         execFn: () => progressingExec(),
@@ -241,7 +277,7 @@ test("⑷ closed_at이 바뀌면(새 닫힘) 다시 1건 (1/1)", () => {
     const callOnce = () => {
       const { fn } = makeSampleFn([3300, 3300]);
       return runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         now: NOW_MS,
         execFn: () => progressingExec(),
@@ -272,7 +308,7 @@ function assertNoOpScenario(label, { setup, expectedReasonToken }) {
     const { fn: sampleFn, calls } = makeSampleFn([3300, 3300]);
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -364,7 +400,7 @@ function assertWakeEligibleScenario(label, verdict) {
     const { fn: sampleFn, calls } = makeSampleFn([3300, 3300]);
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -456,7 +492,7 @@ test("⑹ 전송 실패(fake exec ok:false) -> 사유 칸에 SEND_FAILED, 상태
     const runIdPath = join(dirname(watchDir), "run-id.json");
     const { fn: sampleFn1 } = makeSampleFn([3300, 3300]);
     const failing = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -478,7 +514,7 @@ test("⑹ 전송 실패(fake exec ok:false) -> 사유 칸에 SEND_FAILED, 상태
     const sentArgvs = [];
     const { fn: sampleFn2 } = makeSampleFn([3300, 3300]);
     const retried = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS + 15 * 60000,
       execFn: () => progressingExec(),
@@ -506,7 +542,7 @@ test("Run id 미설정: run-id.json이 없으면 NO_RUN_CONFIGURED로 보내기�
     const { fn: sampleFn } = makeSampleFn([3300, 3300]);
     const sentArgvs = [];
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),
@@ -532,7 +568,7 @@ test("무회귀: memory-gate-state.json이 전혀 없는 기존 호출 패턴은
   withWatchDir((watchDir) => {
     const runIdPath = join(dirname(watchDir), "run-id.json");
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: () => progressingExec(),

@@ -46,12 +46,41 @@ import {
   createMemoizedDefaultLsRemoteFn,
 } from "./watch-run.mjs";
 
-function repoRoot() {
-  return execFileSync("git", ["rev-parse", "--show-toplevel"], {
-    encoding: "utf8",
-  }).trim();
-}
-const ROOT = repoRoot();
+// HYK-510: runWatchOnce 에 실제 저장소 루트를 repoRoot 로 주지 않는다 -- 중단
+// 종결 축이 repoRoot 의 .harness/aborts 를 스스로 읽으므로(watch-run.mjs
+// resolveBlockedTerminationHarnessDir) BLOCKED 를 겪은 워크트리에서는 그날 상태에
+// 따라 결과가 갈린다(HYK-508 실례). 이 시험이 mkdtemp 로 만든 합성 repoRoot(빈
+// .harness)를 대신 준다. 정리는 프로세스 종료 때.
+const SYNTHETIC_ROOT = fs.mkdtempSync(
+  join(tmpdir(), "hyk510-teardown-shadow-root-"),
+);
+fs.mkdirSync(join(SYNTHETIC_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_ROOT, { recursive: true, force: true });
+});
+
+// HYK-510: 위 합성 repoRoot 가 실제로 runWatchOnce 중단 종결 축의 입력이다 -- 빈 합성
+// .harness 면 NONE(실제 워크트리의 .harness/aborts 와 무관). 이 칸이 없으면 repoRoot 를
+// 실제 저장소로 되돌려도 합성 루트에 중단 기록을 심어도 이 파일의 어느 칸도 빨개지지
+// 않는다(옛 칸들은 이 축의 결과를 단언하지 않는다).
+test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보인다 -- 빈 합성 .harness 면 NONE", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-guard-"));
+  try {
+    const result = runWatchOnce({
+      repoRoot: SYNTHETIC_ROOT,
+      watchDir: join(parent, "watch"),
+      now: Date.parse("2026-08-24T09:00:00+09:00"),
+      execFn: () =>
+        JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }),
+    });
+    assert.match(
+      result.line,
+      /blocked_termination_status=NONE blocked_termination_count=0 blocked_termination_source=harness\/aborts/,
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 const NOW_MS = Date.parse("2026-11-02T21:50:00+09:00");
 
 // HYK-464-teardown-shadow-2 B1: 모든 워크트리 목록의 인덱스 0은 "본체"로
@@ -153,7 +182,7 @@ test("HYK-464-teardown-shadow-1 회귀 0: resourceResidue.teardownShadow를 opt-
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: progressingExecFn,
@@ -168,7 +197,7 @@ test("HYK-464-teardown-shadow-1 회귀 0: resourceResidue는 켜져 있어도 te
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: progressingExecFn,
@@ -190,7 +219,7 @@ test("opt-in: 병합 완료 + keep-reason 없음 + 미소비 0 + 라운드 증�
   const notifyDir = tmpNotifyDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       notifyDir,
       now: NOW_MS,
@@ -258,7 +287,7 @@ test("HYK-464-teardown-shadow-2 B1: 본체(인덱스 0)는 나머지 전제가 �
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([{ worktreePath: WT_MAIN, kind: "NA" }]),
@@ -291,7 +320,7 @@ test("HYK-464-teardown-shadow-3 P2-B: keep-reason.md가 있으면(existsFn이 '�
   try {
     const keepReasonFirstLine = "보존: HYK-464 PR 2(무장) 전까지 유지";
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([{ worktreePath: WT_MAIN, kind: "NA" }]),
@@ -321,7 +350,7 @@ test("HYK-464-teardown-shadow-2 B1: 라운드 증거(소비 영수증) 0건인 �
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([
@@ -349,7 +378,7 @@ test("HYK-464-teardown-shadow-2 P1-3: 억제·수집 실패로 발화 대표값(
     // (억제·등급 가림과 같은 성질: HYK-185가 대표값 목록에 올리지 않아도
     // "판정 불가"로 접어야 한다, ELIGIBLE로 새면 안 된다).
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([
@@ -394,7 +423,7 @@ test("HYK-464-teardown-shadow-2 P1-5/C1(+shadow-3 P2-A/P2-C): 은퇴 기록은 r
 
   const run = ({ retirementFiles, retirementContents }) =>
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([
@@ -474,7 +503,7 @@ test("HYK-464-teardown-shadow-2 P1-4: .harness가 디렉터리가 아니면(ENOE
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([{ worktreePath, kind: "NA" }]),
@@ -503,7 +532,7 @@ test("HYK-464-teardown-shadow-2 P1-4: 기본 fs 함수 -- `.harness`가 아예 �
   const watchDir = tmpWatchDir();
   try {
     const result = runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([{ worktreePath, kind: "NA" }]),
@@ -535,7 +564,7 @@ test("opt-in: ELIGIBLE이 1건 이상이면 받는함에 통지 파일이 생기
   try {
     const run = (nowMs) =>
       runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         notifyDir,
         now: nowMs,
@@ -580,7 +609,7 @@ test("opt-in: ELIGIBLE 집합이 사라졌다가(0건) 같은 집합으로 다�
   try {
     const runWithWorktrees = (nowMs, worktrees) =>
       runWatchOnce({
-        repoRoot: ROOT,
+        repoRoot: SYNTHETIC_ROOT,
         watchDir,
         notifyDir,
         now: nowMs,
@@ -610,7 +639,7 @@ test("armed=false 고정: 이 축이 구동하는 어떤 gitFn/lsRemoteFn 호출
   const calls = [];
   try {
     runWatchOnce({
-      repoRoot: ROOT,
+      repoRoot: SYNTHETIC_ROOT,
       watchDir,
       now: NOW_MS,
       execFn: unconsumedExecFn([
