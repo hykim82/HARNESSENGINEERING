@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { mkdirSync, symlinkSync } from "node:fs";
+import { hostname } from "node:os";
+import { basename, dirname } from "node:path";
 import { checkRoleWrite } from "./role-guard.mjs";
 
 const repoRoot = "/repo";
@@ -856,5 +859,448 @@ test("(49) CLI: MultiEdit / NotebookEdit (notebook_path) of the cap file are als
       },
     });
     assert.equal(outside.status, 0, `stderr=${outside.stderr}`);
+  });
+});
+
+// --- HYK-474 slice C round 2 (owner ruling 0922 section 2-1): "is this the cap
+// file" is decided by whether the target REALLY is the same file, not by how
+// the path is spelled. Five spellings reach the cap file through the Windows
+// filesystem but looked like "outside the repo" / "another file" to the shared
+// path normalizer (which stays untouched here, HYK-512): `\\?\C:\...`,
+// `\\.\C:\...`, local UNC `\\localhost\C$\...`, an 8.3 short ROOT
+// (`ADMINI~1`) and an 8.3 short LEAF (`SUPERV~1\CONCUR~1.JSO`).
+//
+// Everything below runs over a synthetic repo made in the temp dir (the real
+// cap file is never touched). Expected values are hand-written; the only
+// values taken from the machine are inputs (the 8.3 names the volume handed
+// out). A target that cannot be resolved fails closed (is treated as the cap
+// file) — the legit-write table below shows that this does not catch
+// unrelated writes.
+
+const IS_WIN = process.platform === "win32";
+const CAP_LEAF_FILE = "concurrency-cap.json";
+const UNRESOLVED_TEXT = "could not be resolved to a real path";
+
+function shortPathOf(p) {
+  if (!IS_WIN) return "";
+  const r = spawnSync(`for %I in ("${p}") do @echo %~sI`, {
+    shell: true,
+    encoding: "utf8",
+  });
+  return r.status === 0 ? r.stdout.trim() : "";
+}
+
+// A synthetic repo whose directory name is in LONG form (realpath.native),
+// holding the cap file, look-alikes, one ordinary file, an alias (junction /
+// symlink) onto scripts/supervisor, and a second synthetic repo with its own
+// cap file ("another repository").
+function withLongRepo(fn) {
+  const dir = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "role-guard-cap2-")),
+  );
+  const other = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "role-guard-cap2-other-")),
+  );
+  try {
+    for (const sub of ["scripts/supervisor", "scripts/check", "other"]) {
+      mkdirSync(join(dir, sub), { recursive: true });
+    }
+    mkdirSync(join(other, "scripts/supervisor"), { recursive: true });
+    writeFileSync(join(dir, "scripts/supervisor", CAP_LEAF_FILE), "{}");
+    writeFileSync(
+      join(dir, "scripts/supervisor", `${CAP_LEAF_FILE}.bak`),
+      "{}",
+    );
+    writeFileSync(join(dir, "scripts/check/exists.mjs"), "//");
+    writeFileSync(join(dir, "other", CAP_LEAF_FILE), "{}");
+    writeFileSync(join(other, "scripts/supervisor", CAP_LEAF_FILE), "{}");
+    writeFileSync(join(other, "notes.txt"), "x");
+    symlinkSync(
+      join(dir, "scripts/supervisor"),
+      join(dir, "alias"),
+      "junction",
+    );
+    return fn(dir.replace(/\\/g, "/"), other.replace(/\\/g, "/"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+}
+
+// The five spellings of the cap file (plus what the platform really does with
+// them). `same` = the spelling really is the cap file on this platform;
+// `orchInside` = the unchanged shared normalizer sees it inside the repo root
+// (known roles are NOT changed by this round: for ORCH the aliases that look
+// "outside" stay not regulated = HYK-512, the shared normalizer).
+// 8.3 names are taken from what the volume handed out; when it handed out
+// none (8.3 creation disabled) the junction alias is used as the stand-in for
+// that spelling (it exercises the same "resolve to the real path" step).
+function capSpellings(dir) {
+  const back = dir.replace(/\//g, "\\");
+  const tail = "\\scripts\\supervisor\\concurrency-cap.json";
+  const junction = {
+    label: "alias(junction)",
+    path: `${dir}/alias/concurrency-cap.json`,
+    same: true,
+    orchInside: true,
+  };
+  const spec = (label, path, same, orchInside) => ({
+    label,
+    path,
+    same,
+    orchInside,
+  });
+  if (!IS_WIN) {
+    // Linux/macOS: the Windows forms are ordinary (never-existing) names there,
+    // so they are not the cap file; the junction alias is the one real alias.
+    return [
+      spec("long-prefix", `\\\\?\\${back}${tail}`, false, false),
+      spec("device-prefix", `\\\\.\\${back}${tail}`, false, false),
+      spec("unc-local", `\\\\localhost\\C$${back}${tail}`, false, false),
+      spec(
+        "8.3-root",
+        `${back}\\scripts\\supervisor\\CONCUR~1.JSO`,
+        false,
+        true,
+      ),
+      spec("8.3-leaf", `${back}\\scripts\\SUPERV~1\\CONCUR~1.JSO`, false, true),
+      junction,
+    ];
+  }
+  const drive = back[0];
+  const rest = back.slice(2);
+  const shortFull = shortPathOf(`${back}${tail}`);
+  const shortSegments = shortFull.split("\\");
+  const leaf83 = shortSegments[shortSegments.length - 1];
+  const sup83 = shortSegments[shortSegments.length - 2];
+  const has83Leaf =
+    shortFull !== "" &&
+    leaf83.toLowerCase() !== CAP_LEAF_FILE &&
+    sup83.toLowerCase() !== "supervisor";
+  const shortParent = shortPathOf(dirname(back));
+  const has83Root =
+    shortParent !== "" &&
+    shortParent.toLowerCase() !== dirname(back).toLowerCase();
+  const root83 = has83Root
+    ? spec("8.3-root", `${shortParent}\\${basename(back)}${tail}`, true, false)
+    : { ...junction, label: "8.3-root(volume has none -> junction stand-in)" };
+  const leaf83Spec = has83Leaf
+    ? spec("8.3-leaf", `${back}\\scripts\\${sup83}\\${leaf83}`, true, true)
+    : { ...junction, label: "8.3-leaf(volume has none -> junction stand-in)" };
+  return [
+    spec("long-prefix", `\\\\?\\${back}${tail}`, true, false),
+    spec("device-prefix", `\\\\.\\${back}${tail}`, true, false),
+    spec("unc-local", `\\\\localhost\\${drive}$${rest}${tail}`, true, false),
+    root83,
+    leaf83Spec,
+    junction,
+  ];
+}
+
+test("(50) the volume's 8.3 name generation is measured first: an 8.3 cell uses a real 8.3 name where the volume hands one out, and the junction stand-in (stated in its label) where it does not", () => {
+  withLongRepo((dir) => {
+    const specs = capSpellings(dir);
+    const labels = specs.map((s) => s.label);
+    if (IS_WIN) {
+      for (const spec of specs.filter((s) => s.label.startsWith("8.3-"))) {
+        if (spec.label.includes("stand-in")) {
+          // 8.3 creation disabled on this volume: the substitute input.
+          assert.equal(spec.path, `${dir}/alias/concurrency-cap.json`);
+        } else {
+          assert.match(spec.path, /~\d/, `no 8.3 name in ${spec.path}`);
+        }
+      }
+    } else {
+      assert.deepEqual(labels, [
+        "long-prefix",
+        "device-prefix",
+        "unc-local",
+        "8.3-root",
+        "8.3-leaf",
+        "alias(junction)",
+      ]);
+    }
+  });
+});
+
+test("(51) CLI: unset / unknown HARNESS_ROLE + the cap file spelled five ways (+ junction alias) -> exit 2 with the SAME-FILE reason (not the unresolved fallback)", () => {
+  withLongRepo((dir) => {
+    for (const spelling of capSpellings(dir)) {
+      for (const [role, shown] of [
+        [undefined, ""],
+        ["", ""],
+        ["ADMIN", "ADMIN"],
+      ]) {
+        const r = runHookCli({
+          dir,
+          role,
+          toolName: "Write",
+          toolInput: { file_path: spelling.path, content: "{}" },
+        });
+        const where = `${spelling.label} role=${JSON.stringify(role)} path=${spelling.path} stderr=${r.stderr}`;
+        if (spelling.same) {
+          assert.equal(r.status, 2, where);
+          assert.ok(r.stderr.includes(CAP_DENY(shown)), where);
+          assert.ok(!r.stderr.includes(UNRESOLVED_TEXT), where);
+        } else {
+          assert.equal(r.status, 0, where);
+          assert.doesNotMatch(r.stderr, /concurrency cap file/, where);
+        }
+      }
+    }
+  });
+});
+
+test("(52) CLI: known role ORCH + the same five spellings stays exactly as before (this round only changes the unset/unknown role; the aliases that look 'outside' stay not regulated for known roles = shared normalizer, HYK-512)", () => {
+  withLongRepo((dir) => {
+    for (const spelling of capSpellings(dir)) {
+      const r = runHookCli({
+        dir,
+        role: "ORCH",
+        toolName: "Write",
+        toolInput: { file_path: spelling.path, content: "{}" },
+      });
+      const where = `${spelling.label} path=${spelling.path} stderr=${r.stderr}`;
+      assert.doesNotMatch(r.stderr, /concurrency cap file/, where);
+      assert.ok(!r.stderr.includes(UNRESOLVED_TEXT), where);
+      if (spelling.orchInside) {
+        assert.equal(r.status, 2, where);
+        assert.match(
+          r.stderr,
+          /ORCH may only write \.harness\/<role>-task\.md task files, not '[^']+'/,
+          where,
+        );
+      } else {
+        // outside the repo root as far as the (unchanged) normalizer can tell:
+        // allowed, and silent (no warning is printed for "not regulated").
+        assert.equal(r.status, 0, where);
+      }
+    }
+  });
+});
+
+test("(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share) are the cap file too", () => {
+  withLongRepo((dir) => {
+    const back = dir.replace(/\//g, "\\");
+    const drive = back[0];
+    const rest = back.slice(2);
+    const tail = "\\scripts\\supervisor\\concurrency-cap.json";
+    const forms = IS_WIN
+      ? [
+          `\\\\?\\UNC\\localhost\\${drive}$${rest}${tail}`,
+          `\\\\127.0.0.1\\${drive}$${rest}${tail}`,
+          `\\\\${hostname()}\\${drive}$${rest}${tail}`,
+          `\\\\localhost\\${drive.toLowerCase()}$${rest}${tail}`,
+          `//?/${dir}/scripts/supervisor/concurrency-cap.json`,
+          `//./${dir}/scripts/supervisor/concurrency-cap.json`,
+          `\\??\\${back}${tail}`,
+          `\\\\?\\${back.toLowerCase()}${tail.toUpperCase()}`,
+        ]
+      : [];
+    for (const filePath of forms) {
+      for (const role of [undefined, "", "ADMIN", "coder"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        assert.equal(result.ok, false, `${role} x ${filePath}`);
+        assert.equal(
+          result.reason,
+          CAP_DENY(role ?? ""),
+          `${role} x ${filePath}`,
+        );
+      }
+    }
+    // Linux/macOS: those spellings are not forms of a local path there, so the
+    // list above is empty by design (not skipped): the platform-neutral alias
+    // forms are in (51) (junction) and the legit table below.
+    assert.equal(forms.length, IS_WIN ? 8 : 0);
+  });
+});
+
+test("(54) a symlink/junction alias of the cap file's folder is the cap file (unit, platform-neutral); another file reached through the same alias is not", () => {
+  withLongRepo((dir) => {
+    for (const role of [undefined, "ADMIN"]) {
+      const same = checkRoleWrite({
+        role,
+        filePath: `${dir}/alias/concurrency-cap.json`,
+        repoRoot: dir,
+      });
+      assert.equal(same.ok, false);
+      assert.equal(same.reason, CAP_DENY(role ?? ""));
+      const aliasOfBak = checkRoleWrite({
+        role,
+        filePath: `${dir}/alias/concurrency-cap.json.bak`,
+        repoRoot: dir,
+      });
+      assert.equal(aliasOfBak.ok, true);
+      assert.equal(aliasOfBak.warn, true);
+    }
+  });
+});
+
+// Legit writes of an unset / unknown-role seat must stay "warn and allow" (or
+// "not regulated" outside the repo). [label, target, expected warn].
+function legitCases(dir, other) {
+  const back = dir.replace(/\//g, "\\");
+  const cases = [
+    [
+      "another repo's cap file",
+      `${other}/scripts/supervisor/concurrency-cap.json`,
+      undefined,
+    ],
+    ["file outside the repo", `${other}/notes.txt`, undefined],
+    ["brand-new file", "scripts/check/brand-new.mjs", true],
+    ["brand-new nested folders", "new/deeper/er/file.txt", true],
+    [
+      "cap.json.bak (exists)",
+      "scripts/supervisor/concurrency-cap.json.bak",
+      true,
+    ],
+    ["other/concurrency-cap.json (exists)", "other/concurrency-cap.json", true],
+    [
+      "below a plain file (ENOTDIR)",
+      "scripts/check/exists.mjs/child.txt",
+      true,
+    ],
+    [
+      "folder named like the cap file",
+      "scripts/supervisor/concurrency-cap.json/x",
+      true,
+    ],
+    ["alias of a non-cap file", `${dir}/alias/concurrency-cap.json.bak`, true],
+    ["absolute legit file", `${dir}/scripts/check/exists.mjs`, true],
+    ["legit file at the repo root", "README.md", true],
+  ];
+  if (IS_WIN) {
+    const drive = back[0];
+    const rest = back.slice(2);
+    const legit = "\\scripts\\check\\exists.mjs";
+    cases.push(
+      ["legit file, \\\\?\\ spelling", `\\\\?\\${back}${legit}`, undefined],
+      ["legit file, \\\\.\\ spelling", `\\\\.\\${back}${legit}`, undefined],
+      [
+        "legit file, local UNC spelling",
+        `\\\\localhost\\${drive}$${rest}${legit}`,
+        undefined,
+      ],
+      ["remote UNC file", "\\\\fileserver\\share\\notes.txt", undefined],
+      [
+        "remote UNC under \\\\?\\UNC\\",
+        "\\\\?\\UNC\\fileserver\\share\\notes.txt",
+        undefined,
+      ],
+      [
+        "volume-GUID file without cap-ish names",
+        "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
+        undefined,
+      ],
+      ["drive-relative file without cap-ish names", "D:data\\notes.txt", true],
+    );
+    const shortLegit = shortPathOf(`${back}${legit}`);
+    if (
+      shortLegit &&
+      shortLegit.toLowerCase() !== `${back}${legit}`.toLowerCase()
+    ) {
+      cases.push(["legit file, 8.3 spelling", shortLegit, undefined]);
+    }
+  }
+  return cases;
+}
+
+test("(55) legit writes with an unset / unknown role are NOT blocked: other repository's cap file, outside file, brand-new file, new nested folders, look-alike names, a path below a plain file, and the same legit files spelled through the aliases", () => {
+  withLongRepo((dir, other) => {
+    for (const [label, filePath, wantWarn] of legitCases(dir, other)) {
+      for (const role of [undefined, "", "ADMIN"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        assert.equal(
+          result.ok,
+          true,
+          `${label} role=${role} -> ${result.reason}`,
+        );
+        assert.equal(
+          result.warn,
+          wantWarn,
+          `${label} role=${role} -> ${result.reason}`,
+        );
+        assert.doesNotMatch(result.reason, /cap 파일은/, label);
+      }
+    }
+  });
+});
+
+test("(56) CLI: the legit writes above also pass end to end (exit 0, no cap reason) for an unset role", () => {
+  withLongRepo((dir, other) => {
+    for (const file_path of [
+      `${other}/scripts/supervisor/concurrency-cap.json`,
+      `${dir}/scripts/check/brand-new.mjs`,
+      `${dir}/scripts/supervisor/concurrency-cap.json.bak`,
+      `${dir}/other/concurrency-cap.json`,
+      `${dir}/new/nested/folders/file.txt`,
+    ]) {
+      const r = runHookCli({
+        dir,
+        role: undefined,
+        toolName: "Write",
+        toolInput: { file_path, content: "x" },
+      });
+      assert.equal(r.status, 0, `${file_path} stderr=${r.stderr}`);
+      assert.doesNotMatch(
+        r.stderr,
+        /concurrency cap file|cap 파일은/,
+        file_path,
+      );
+      assert.ok(!r.stderr.includes(UNRESOLVED_TEXT), file_path);
+    }
+  });
+});
+
+test("(57) fail closed: a target that cannot be resolved to a real path is treated as the cap file for an unset / unknown role (and only then)", () => {
+  withLongRepo((dir) => {
+    // A NUL byte makes the path impossible to resolve (Node throws a
+    // non-"does not exist" error): the unresolved fallback must deny it.
+    const nul = "scripts/supervisor/concurrency-cap.json\0x";
+    for (const role of [undefined, "", "ADMIN"]) {
+      const result = checkRoleWrite({ role, filePath: nul, repoRoot: dir });
+      assert.equal(result.ok, false, `${role}`);
+      assert.ok(result.reason.includes(UNRESOLVED_TEXT), result.reason);
+      assert.match(result.reason, /cap 파일은 역할 미설정이면 거부/);
+      assert.match(result.reason, /해석 실패는 fail-closed/);
+    }
+    const r = runHookCli({
+      dir,
+      role: undefined,
+      toolName: "Write",
+      toolInput: { file_path: nul, content: "x" },
+    });
+    assert.equal(r.status, 2, `stderr=${r.stderr}`);
+    assert.ok(r.stderr.includes(UNRESOLVED_TEXT), r.stderr);
+    // A known role never reaches the resolution step: unchanged behavior.
+    const coder = checkRoleWrite({
+      role: "CODER",
+      filePath: nul,
+      repoRoot: dir,
+    });
+    assert.ok(!String(coder.reason).includes(UNRESOLVED_TEXT));
+  });
+});
+
+test("(58) fail closed, forms that cannot be mapped to a local path are judged by name: cap file name or an 8.3-looking segment -> denied; ordinary names -> allowed", () => {
+  withLongRepo((dir) => {
+    const denied = IS_WIN
+      ? [
+          "\\\\fileserver\\share\\concurrency-cap.json",
+          "\\\\?\\UNC\\fileserver\\share\\concurrency-cap.json",
+          "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\scripts\\SUPERV~1\\CONCUR~1.JSO",
+          "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\scripts\\supervisor\\concurrency-cap.json",
+          "\\\\localhost\\myshare\\scripts\\supervisor\\concurrency-cap.json",
+          "C:scripts\\supervisor\\concurrency-cap.json",
+        ]
+      : [];
+    for (const filePath of denied) {
+      for (const role of [undefined, "ADMIN"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        assert.equal(result.ok, false, `${role} x ${filePath}`);
+        assert.ok(result.reason.includes(UNRESOLVED_TEXT), result.reason);
+      }
+    }
+    assert.equal(denied.length, IS_WIN ? 6 : 0);
   });
 });
