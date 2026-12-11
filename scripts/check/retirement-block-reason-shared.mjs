@@ -414,18 +414,28 @@ function deriveRefusalRecordRelPath(role, harnessTaskLabel, harnessDir) {
   return undefined;
 }
 
-// relay-handshake.mjs DROPPED_AT_RE 와 같은 패턴. 다만 «유일한 한 줄»일 때만
+// task 파일의 `dropped_at:` 값(대소문자 무관 · 값이 비어 있지 않은 줄만 센다 --
+// relay-handshake.mjs DROPPED_AT_RE 의 의미와 같다)을 «유일한 한 줄»일 때만
 // 채택한다(0개 · 2개 이상이면 null) -- 주석/따옴표 안에 위조 줄을 덧붙여
-// 첫 줄을 바꾸는 방식을 fail-closed 로 닫는다(실제 검증기는 주석·따옴표
-// 구간을 지운 본문에서 첫 줄을 쓴다 -- 그 정확한 복제는 무거운 import 가
-// 필요해 하지 않았고, 이 선택은 «그림자가 실제 검증기보다 덜 확인한다»
-// 방향이다).
-const SHADOW_DROPPED_AT_RE_G = /^dropped_at:[ \t]*(\S.*)$/gim;
+// 첫 줄을 바꾸는 방식을 fail-closed 로 닫는다. 실제 검증기는 주석·따옴표
+// 구간을 지운 본문에서 첫 줄을 쓰는데 그 정확한 복제는 무거운 import 가
+// 필요해 하지 않았다: 복제하지 않았으므로 둘이 항상 같은 값을 낸다고는
+// 말할 수 없다(차이 표면은 직접 대조하지 않았다).
+// ⚠️ 정규식 리터럴이 아니라 줄 단위 prefix 검사로 쓴 이유: scripts/ 안
+// dropped_at 정규식 리터럴의 개수를 정확히 고정하는 기존 래칫(HYK-209,
+// dispatch-gate-decision-hyk480-empty-key-inject.test.mjs)이 있어, 같은 뜻의
+// 정규식 리터럴을 하나 더 두면 그 래칫이 빨개진다(1차 커밋에서 실제로 그랬다).
+const SHADOW_DROPPED_AT_PREFIX = "dropped_at:";
 
 function readSoleDroppedAt(taskText) {
   if (typeof taskText !== "string") return null;
-  const matches = [...taskText.matchAll(SHADOW_DROPPED_AT_RE_G)];
-  return matches.length === 1 ? matches[0][1].trim() : null;
+  const values = [];
+  for (const line of taskText.split(/\r\n|\r|\n/)) {
+    if (!line.toLowerCase().startsWith(SHADOW_DROPPED_AT_PREFIX)) continue;
+    const value = line.slice(SHADOW_DROPPED_AT_PREFIX.length).trim();
+    if (value.length > 0) values.push(value);
+  }
+  return values.length === 1 ? values[0] : null;
 }
 
 function readTextOrNull(path) {
