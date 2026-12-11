@@ -19,6 +19,7 @@ import {
   SCHEDULE_PLAN_REASON,
   TASK_NAME,
 } from "./schedule-plan-core.mjs";
+import { runWatchOnce } from "./watch-run.mjs";
 
 function repoRoot() {
   return execFileSync("git", ["rev-parse", "--show-toplevel"], {
@@ -378,9 +379,15 @@ test(
     // 위해 별도로 덧붙이는 실 watch-run.mjs 플래그다 -- 위의 conhost
     // 감쌈/repo-root/watch-dir 재구성과는 무관해 "손으로 다시 조립"
     // 원칙을 깨지 않는다.
+    // HYK-510 2R 조각 a(판정 2322 §3-1): 이 칸의 자식(watch-run -> 감지기)은 이 저장소
+    // (ROOT)의 «실제 워크트리들»을 열거해 관제실 `watch/dispatch-start-observations.json`
+    // 에 관측을 이어붙였다(2026-12-11 단독 실행 전후 sha 실측: 두 실제 워크트리 키 갱신).
+    // 합성 관측 파일 경로를 주입해 그 쓰기를 이 칸이 만든 합성 폴더로 돌린다 -- 단언은 무변.
     const restArgs = [
       ...restTokens.map((t) => t.replace(/^"|"$/g, "")),
       "--no-reach",
+      "--dispatch-start-store",
+      join(watchDir, "dispatch-start-observations.json"),
     ];
 
     const psArgList = restArgs
@@ -434,6 +441,67 @@ test(
     fs.rmSync(watchDir, { recursive: true, force: true });
   },
 );
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 조각 a (판정 2322 §3-1) -- 관제실 관측 저장소 경로 주입 인자 1개
+// (`--dispatch-start-store <경로>`)가 감시 러너(watch-run) -> 자식 감지기 사이로
+// «그대로» 전달되는지. 합성 폴더 · 가짜 execFn 만 쓴다 -- 실제 관제실 파일 읽기·쓰기 0,
+// 실제 orca 0. (감지기 쪽 해석 칸은 dispatch-start-wire.test.mjs -- orch-stall-detect.mjs
+// import 허용 목록(등록 목록)에 이미 있는 시험 파일이다.)
+// ---------------------------------------------------------------------------
+test("HYK-510 2R a: runWatchOnce -- 자식 감지기 argv 는 dispatchStartStorePath 를 주면 맨 끝에 `--dispatch-start-store <경로>` 가 붙고, 안 주면 옛 argv 와 정확히 같다 (2/2)", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-argv-"));
+  try {
+    const repoRootDir = join(parent, "repo");
+    fs.mkdirSync(join(repoRootDir, ".harness"), { recursive: true });
+    const watchDir = join(parent, "watch");
+    const detectorPath = join(parent, "fake-detector.mjs");
+    const record = (extra) => {
+      const calls = [];
+      runWatchOnce({
+        repoRoot: repoRootDir,
+        watchDir,
+        detectorPath,
+        nodePath: "node-fake",
+        now: NOW_MS,
+        execFn: (cmd, args) => {
+          calls.push([cmd, args]);
+          return JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" });
+        },
+        ...extra,
+      });
+      return calls[0];
+    };
+    const noticeState = join(watchDir, "unconsumed-notice-state.json");
+    assert.deepEqual(record({}), [
+      "node-fake",
+      [
+        detectorPath,
+        "--repo-root",
+        repoRootDir,
+        "--json",
+        "--unconsumed-notice-state",
+        noticeState,
+      ],
+    ]);
+    const injected = join(parent, "synthetic-store.json");
+    assert.deepEqual(record({ dispatchStartStorePath: injected }), [
+      "node-fake",
+      [
+        detectorPath,
+        "--repo-root",
+        repoRootDir,
+        "--json",
+        "--unconsumed-notice-state",
+        noticeState,
+        "--dispatch-start-store",
+        injected,
+      ],
+    ]);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // fail-closed 검증 -- ★mutation #2/#3 표적 가드가 실제로 거부하는지.
