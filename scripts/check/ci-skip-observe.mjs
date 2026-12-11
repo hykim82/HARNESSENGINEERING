@@ -17,12 +17,19 @@
 //   `﹣ <test name> (<ms>ms) # <reason>`   (U+FE63 symbol; `# SKIP` when no reason)
 // The runner is NOT touched (no change to isolated-suite-runner.mjs).
 //
-// WHAT IT PRINTS (notice annotations only; at most 9 lines -- GitHub shows
+// WHAT IT PRINTS (notice annotations only; at most 5 notices -- GitHub shows
 // about 10 notices per step and ambient-sweep-report already uses 1):
-//   1 summary line, <= MAX_UNREGISTERED_SHOWN names NOT in the registry,
-//   1 "more" line, 1 registry-unseen line, 1 cross-check line.
-// A missing / unreadable / cut-off input is an "OBSERVATION UNAVAILABLE"
-// notice -- never a silent zero.
+//   1 summary notice (counts; unchanged shape),
+//   1 `unregistered` notice = EVERY skipped cell NOT in the registry, one body
+//     line per cell (at most MAX_UNREGISTERED_SHOWN lines, then one
+//     "N more ... not shown" line),
+//   1 `registered` notice = the same for the cells the registry covers
+//     (what passed as a legitimate skip is visible too),
+//   1 registry-unseen notice, 1 cross-check notice (summary / mismatch).
+// A notice body has several lines; they are joined with `%0A` (the workflow-
+// command data escape for a newline, with `%` -> `%25` first). A missing /
+// unreadable / cut-off input is an "OBSERVATION UNAVAILABLE" notice -- never a
+// silent zero.
 //
 // WHAT IT IS NOT: a gate. Every function returns rc 0 and the CLI exits 0
 // for every input. Turning "NOT registered" into red is a later slice that
@@ -34,8 +41,15 @@
 // shape change. (2) A test that silently `return`s instead of skipping is
 // invisible to any log reader. (3) A skip name carries no file path: the
 // registry matches by a literal substring of the cell name. (4) The registry
-// is hand-written from reading the sources; it has not been measured against
-// a real CI run.
+// is hand-written from reading the sources; the first 7 entries were counted
+// at two real CI runs, the other 8 are matched by name to CI notices or
+// derived from the sources and wait for the first CI run of this format.
+// (5) One-notice-per-group is a design choice, not a measured GitHub limit:
+// "about 10 notices per step, 50 per job" comes from a GitHub community
+// discussion (not from the docs), the maximum size of ONE annotation message
+// was not measured here, and whether the `%0A` newlines survive into the
+// anonymous REST `check-runs/<id>/annotations` `message` field is shown only
+// by the first CI run with this format.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,7 +59,14 @@ import {
   scrubName,
 } from "./ci-fail-annotate.mjs";
 
-export const MAX_UNREGISTERED_SHOWN = 5;
+// Lines listed inside ONE notice per group (NOT registered / registered); the
+// rest is summed in a last "N more" line. Per-line text is cut to
+// MAX_NAME_SHOWN + MAX_REASON_SHOWN characters, so a full notice is about
+// 60 x 170 = 10 KB. (Size limit of one annotation message: see HONEST LIMITS.)
+export const MAX_UNREGISTERED_SHOWN = 60;
+export const MAX_REGISTERED_SHOWN = 60;
+export const MAX_NAME_SHOWN = 100;
+export const MAX_REASON_SHOWN = 60;
 export const MAX_UNSEEN_IDS_SHOWN = 8;
 export const DEFAULT_REGISTRY_PATH = fileURLToPath(
   new URL("./ci-legit-skips.json", import.meta.url),
@@ -179,10 +200,38 @@ function readRunnerLogs(dir, { readdir, readFile }) {
   };
 }
 
+// One body line = one skipped cell. A name / reason cannot hold a line break:
+// SKIP_LINE_RE's `.` never matches CR, LF, U+2028 or U+2029, so a skip is
+// extracted only from one physical line. `%` is escaped later by escapeData
+// (`%` -> `%25` BEFORE the line joins become `%0A`), so a literal `%0A` typed
+// inside a name stays text instead of becoming a second body line, and
+// scrubName turns `::` into `: :` so a name cannot open a second workflow
+// command.
+function shorten(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 function skipLabel(skip) {
-  const name = scrubName(skip.name);
-  const reason = skip.reason === "SKIP" ? "" : scrubName(skip.reason);
+  const name = shorten(scrubName(skip.name), MAX_NAME_SHOWN);
+  const reason =
+    skip.reason === "SKIP"
+      ? ""
+      : shorten(scrubName(skip.reason), MAX_REASON_SHOWN);
   return reason ? `${name} -- ${reason}` : name;
+}
+
+// ONE notice for a whole group of skipped cells: a header line, one line per
+// cell (at most `cap`), and a last "N more ... not shown" line when the group
+// is longer than the cap. The lines are joined with "\n"; notice() encodes
+// them as `%0A` (GitHub workflow-command data escaping).
+function listNotice(subtitle, heading, items, cap, moreWord) {
+  const body = [`${heading} (${items.length}):`, ...items.slice(0, cap)];
+  if (items.length > cap) {
+    body.push(
+      `${items.length - cap} more ${moreWord} skip(s) not shown (${items.length} total, ${cap} shown)`,
+    );
+  }
+  return notice(subtitle, body.join("\n"));
 }
 
 function buildLines({ run, entries }) {
@@ -192,7 +241,7 @@ function buildLines({ run, entries }) {
   for (const skip of run.skips) {
     const hit = entries.find((e) => skip.name.includes(e.name_contains));
     if (hit) {
-      registered.push(skip);
+      registered.push({ ...skip, id: hit.id });
       matchedIds.add(hit.id);
     } else {
       unregistered.push(skip);
@@ -205,14 +254,25 @@ function buildLines({ run, entries }) {
       `run ${run.runNumber} [${run.files}]: ${run.skips.length} skipped · ${registered.length} registered · ${unregistered.length} NOT registered · ${unseen.length} registry ${unseen.length === 1 ? "entry" : "entries"} unseen · shadow (job result unchanged)`,
     ),
   ];
-  for (const skip of unregistered.slice(0, MAX_UNREGISTERED_SHOWN)) {
-    lines.push(notice("unregistered", skipLabel(skip)));
-  }
-  if (unregistered.length > MAX_UNREGISTERED_SHOWN) {
+  if (unregistered.length > 0) {
     lines.push(
-      notice(
-        "more",
-        `${unregistered.length - MAX_UNREGISTERED_SHOWN} more NOT-registered skip(s) not shown (${unregistered.length} total, ${MAX_UNREGISTERED_SHOWN} shown)`,
+      listNotice(
+        "unregistered",
+        "NOT-registered skipped cells",
+        unregistered.map(skipLabel),
+        MAX_UNREGISTERED_SHOWN,
+        "NOT-registered",
+      ),
+    );
+  }
+  if (registered.length > 0) {
+    lines.push(
+      listNotice(
+        "registered",
+        "registered skipped cells",
+        registered.map((skip) => `[${skip.id}] ${skipLabel(skip)}`),
+        MAX_REGISTERED_SHOWN,
+        "registered",
       ),
     );
   }

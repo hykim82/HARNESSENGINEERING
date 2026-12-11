@@ -202,7 +202,7 @@ test("HYK-368 결선: 성공 보고 줄은 바이트 그대로 첫 줄이고, �
     );
     assert.ok(
       lines.includes(
-        "::notice title=ci-skip-observe unregistered::wiring unregistered cell",
+        "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Awiring unregistered cell",
       ),
       `observer notice missing: ${res.stdout}`,
     );
@@ -224,7 +224,7 @@ test("HYK-368 결선: 실패 보고(마커 없음)도 줄 바이트와 exit code
     );
     assert.ok(
       lines.includes(
-        "::notice title=ci-skip-observe unregistered::wiring cell on a red report",
+        "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Awiring cell on a red report",
       ),
     );
   });
