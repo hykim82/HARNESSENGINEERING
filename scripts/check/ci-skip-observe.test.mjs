@@ -29,6 +29,7 @@ import {
   runObserveCli,
   loadRegistry,
   MAX_UNREGISTERED_SHOWN,
+  MAX_REGISTERED_SHOWN,
 } from "./ci-skip-observe.mjs";
 
 const SKIP = "﹣"; // ﹣ small hyphen-minus: the spec reporter's skip symbol
@@ -136,9 +137,13 @@ test("1b RED→GREEN: 합성 spec 로그에 등록 밖 skip 1개 -> notice 에 �
     const registryPath = writeRegistry(dir);
     const res = observeSkips({ dir, registryPath });
     assert.equal(res.rc, 0);
+    // 1b (판정 1520 §1 ①): the NOT-registered group is ONE notice with a
+    // header line + one body line per cell, newlines encoded as `%0A`; the
+    // registered group is a second notice.
     assert.deepEqual(res.lines, [
       "::notice title=ci-skip-observe::run 1 [main]: 2 skipped · 1 registered · 1 NOT registered · 1 registry entry unseen · shadow (job result unchanged)",
-      "::notice title=ci-skip-observe unregistered::brand new unregistered cell -- pwsh 없음 -- 검증 불가",
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Abrand new unregistered cell -- pwsh 없음 -- 검증 불가",
+      "::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[alpha] synthetic-alpha cell: registered one",
       "::notice title=ci-skip-observe registry-unseen::1 registry entry matched no skipped cell this run: beta",
     ]);
   });
@@ -157,9 +162,15 @@ test("등록 안 skip -> 등록 밖 0 (등록 밖 줄이 없다)", () => {
     );
     const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
     assert.equal(res.rc, 0);
+    // 0 NOT registered: no `unregistered` notice at all; the two registered
+    // cells are listed (with their registry ids) in the `registered` notice.
     assert.deepEqual(res.lines, [
       "::notice title=ci-skip-observe::run 2 [main]: 2 skipped · 2 registered · 0 NOT registered · 0 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe registered::registered skipped cells (2):%0A[alpha] synthetic-alpha cell: one%0A[beta] synthetic-beta cell: two -- reason B",
     ]);
+    assert.ok(
+      !res.lines.some((l) => l.includes("ci-skip-observe unregistered")),
+    );
   });
 });
 
@@ -211,15 +222,10 @@ test("가장 큰 N 의 main + serial 로그를 함께 읽는다 (작은 N 은 �
       res.lines[0],
       "::notice title=ci-skip-observe::run 3 [main+serial]: 2 skipped · 0 registered · 2 NOT registered · 2 registry entries unseen · shadow (job result unchanged)",
     );
-    assert.ok(
-      res.lines.includes(
-        "::notice title=ci-skip-observe unregistered::main pass skip",
-      ),
-    );
-    assert.ok(
-      res.lines.includes(
-        "::notice title=ci-skip-observe unregistered::serial family skip -- serial reason",
-      ),
+    // main-log skip first, then the serial-log skip, both in ONE notice.
+    assert.equal(
+      res.lines[1],
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (2):%0Amain pass skip%0Aserial family skip -- serial reason",
     );
     assert.ok(!res.lines.some((l) => l.includes("stale old run skip")));
   });
@@ -321,7 +327,7 @@ test("요약 줄 없음(끊긴 로그) -> 이름은 보이되 '교차 확인 불
     );
     assert.ok(
       res.lines.includes(
-        "::notice title=ci-skip-observe unregistered::cut off skip",
+        "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Acut off skip",
       ),
     );
   });
@@ -347,35 +353,134 @@ test("추출 수 != 요약 skipped -> '불일치' notice (모양이 달라 못 �
   });
 });
 
-test("annotation 상한: 등록 밖 8건 -> 이름 5건 + '3 more' 1줄 (notice 총 줄 수 상한)", () => {
+// Helper for the cap cells: a log with `n` NOT-registered skips named
+// `unreg cell 1..n`, and the body of the `unregistered` notice split on the
+// `%0A` newline encoding.
+function unregisteredBodyLines(n) {
+  let body = [];
   withDir((dir) => {
-    const lines = [];
-    for (let i = 1; i <= 8; i++)
-      lines.push(skipLine(`unreg cell ${i}`, "SKIP"));
+    const skips = [];
+    for (let i = 1; i <= n; i++)
+      skips.push(skipLine(`unreg cell ${i}`, "SKIP"));
     writeLog(
       dir,
       "full-runner-1.log",
-      spec([...lines, ...summaryLines({ tests: 8, skipped: 8 })]),
+      spec([...skips, ...summaryLines({ tests: n, skipped: n })]),
     );
     const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
     assert.equal(res.rc, 0);
-    assert.equal(MAX_UNREGISTERED_SHOWN, 5);
-    const named = res.lines.filter((l) =>
+    const notices = res.lines.filter((l) =>
       l.startsWith("::notice title=ci-skip-observe unregistered::"),
     );
-    assert.deepEqual(named, [
-      "::notice title=ci-skip-observe unregistered::unreg cell 1",
-      "::notice title=ci-skip-observe unregistered::unreg cell 2",
-      "::notice title=ci-skip-observe unregistered::unreg cell 3",
-      "::notice title=ci-skip-observe unregistered::unreg cell 4",
-      "::notice title=ci-skip-observe unregistered::unreg cell 5",
-    ]);
-    assert.ok(
-      res.lines.includes(
-        "::notice title=ci-skip-observe more::3 more NOT-registered skip(s) not shown (8 total, 5 shown)",
-      ),
+    assert.equal(notices.length, 1, "exactly ONE unregistered notice");
+    assert.ok(!notices[0].includes("\n"), "a notice is a single stdout line");
+    body = notices[0]
+      .slice("::notice title=ci-skip-observe unregistered::".length)
+      .split("%0A");
+    // total notices: summary + unregistered + registry-unseen = 3 (<= 5)
+    assert.equal(res.lines.length, 3, `lines=${res.lines.length}`);
+  });
+  return body;
+}
+
+test("annotation 상한: 등록 밖 63건 -> 이름 60줄 + '3 more' 1줄 (notice 는 1장 · 총 notice 수 상한 안)", () => {
+  assert.equal(MAX_UNREGISTERED_SHOWN, 60);
+  const body = unregisteredBodyLines(63);
+  // header + 60 name lines + 1 "more" line
+  assert.equal(body.length, 62);
+  assert.equal(body[0], "NOT-registered skipped cells (63):");
+  assert.equal(body[1], "unreg cell 1");
+  assert.equal(body[60], "unreg cell 60");
+  assert.equal(
+    body[61],
+    "3 more NOT-registered skip(s) not shown (63 total, 60 shown)",
+  );
+  assert.ok(!body.includes("unreg cell 61"));
+});
+
+test("annotation 상한(경계): 등록 밖 정확히 60건 -> 60줄 전부, '외 n' 줄 없음 / 61건 -> 60줄 + '1 more'", () => {
+  const exactly60 = unregisteredBodyLines(60);
+  assert.equal(exactly60.length, 61); // header + 60
+  assert.equal(exactly60[0], "NOT-registered skipped cells (60):");
+  assert.equal(exactly60[60], "unreg cell 60");
+  assert.ok(!exactly60.some((l) => l.includes("more NOT-registered")));
+  const over = unregisteredBodyLines(61);
+  assert.equal(over.length, 62);
+  assert.equal(over[0], "NOT-registered skipped cells (61):");
+  assert.equal(over[60], "unreg cell 60");
+  assert.equal(
+    over[61],
+    "1 more NOT-registered skip(s) not shown (61 total, 60 shown)",
+  );
+  assert.ok(!over.includes("unreg cell 61"));
+});
+
+test("등록 밖 8건 -> 예전에는 5건에서 잘렸지만 이제 notice 1장에 8줄 전부 (다섯 건 상한 폐기)", () => {
+  const body = unregisteredBodyLines(8);
+  assert.deepEqual(body, [
+    "NOT-registered skipped cells (8):",
+    "unreg cell 1",
+    "unreg cell 2",
+    "unreg cell 3",
+    "unreg cell 4",
+    "unreg cell 5",
+    "unreg cell 6",
+    "unreg cell 7",
+    "unreg cell 8",
+  ]);
+});
+
+test("등록 안 notice 도 같은 상한: 등록 안 61건 -> 60줄([id] 붙음) + '1 more registered' 1줄, 등록 밖 notice 는 없다", () => {
+  withDir((dir) => {
+    const skips = [];
+    for (let i = 1; i <= 61; i++)
+      skips.push(skipLine(`synthetic-alpha cell ${i}`, "SKIP"));
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      spec([...skips, ...summaryLines({ tests: 61, skipped: 61 })]),
     );
-    assert.ok(res.lines.length <= 9, `lines=${res.lines.length}`);
+    const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
+    assert.equal(res.rc, 0);
+    assert.equal(MAX_REGISTERED_SHOWN, 60);
+    const notices = res.lines.filter((l) =>
+      l.startsWith("::notice title=ci-skip-observe registered::"),
+    );
+    assert.equal(notices.length, 1);
+    const body = notices[0]
+      .slice("::notice title=ci-skip-observe registered::".length)
+      .split("%0A");
+    assert.equal(body.length, 62);
+    assert.equal(body[0], "registered skipped cells (61):");
+    assert.equal(body[1], "[alpha] synthetic-alpha cell 1");
+    assert.equal(body[60], "[alpha] synthetic-alpha cell 60");
+    assert.equal(
+      body[61],
+      "1 more registered skip(s) not shown (61 total, 60 shown)",
+    );
+    assert.ok(
+      !res.lines.some((l) => l.includes("ci-skip-observe unregistered")),
+    );
+  });
+});
+
+test("긴 이름 · 긴 사유는 줄 안에서 잘린다(이름 100자 · 사유 60자 + '…'), 줄 수는 늘지 않는다", () => {
+  withDir((dir) => {
+    const longName = `${"n".repeat(99)}XYZ`; // 102 chars -> first 99 + "…"
+    const longReason = `${"r".repeat(59)}XYZ`; // 62 chars -> first 59 + "…"
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      spec([
+        skipLine(longName, longReason),
+        ...summaryLines({ tests: 1, skipped: 1 }),
+      ]),
+    );
+    const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
+    assert.equal(
+      res.lines[1],
+      `::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0A${"n".repeat(99)}… -- ${"r".repeat(59)}…`,
+    );
   });
 });
 
@@ -393,7 +498,65 @@ test("이름 안의 '::' · 줄바꿈 · 시크릿 모양은 두 번째 워크�
     const nameLine = res.lines.find((l) => l.includes("unregistered"));
     assert.equal(
       nameLine,
-      "::notice title=ci-skip-observe unregistered::evil : :error: :boom 100%25",
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Aevil : :error: :boom 100%25",
+    );
+  });
+});
+
+// 1520 §1-2 ⓐ (must not weaken): with several names in ONE notice, a name can
+// still neither open a second workflow command nor forge an extra body line.
+test("이름 안의 '::' · '%0A' · '%0D' · '%' 는 여러 이름이 든 notice 1장에서도 줄을 위장하지 못한다 (본문 줄 수 = 헤더 + 이름 수)", () => {
+  withDir((dir) => {
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      spec([
+        skipLine("forge %0A::error::line two", "reason %0D::warning::x"),
+        skipLine("::error::first", "SKIP"),
+        skipLine("plain 100% name", "SKIP"),
+        ...summaryLines({ tests: 3, skipped: 3 }),
+      ]),
+    );
+    const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
+    assert.equal(res.rc, 0);
+    // the whole result is single stdout lines (no raw CR / LF anywhere)
+    for (const l of res.lines)
+      assert.ok(!/[\r\n]/.test(l), `raw newline in ${l}`);
+    // `%` is escaped to `%25` FIRST, so the typed text `%0A` / `%0D` stays
+    // text (`%250A` / `%250D`) and only our own joins are real `%0A`.
+    assert.equal(
+      res.lines[1],
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (3):%0Aforge %250A: :error: :line two -- reason %250D: :warning: :x%0A: :error: :first%0Aplain 100%25 name",
+    );
+    // exactly header + 3 cells = 4 body lines
+    const body = res.lines[1]
+      .slice("::notice title=ci-skip-observe unregistered::".length)
+      .split("%0A");
+    assert.equal(body.length, 4);
+    // and no body line carries a `::` that could open a second command
+    for (const l of body) assert.ok(!l.includes("::"), `:: in body line ${l}`);
+  });
+});
+
+test("로그 안에서 이름이 물리적으로 두 줄로 쪼개져 있어도 notice 는 추출된 skip 하나당 한 줄이다 (CR 이 낀 줄은 추출 안 됨 -> 불일치 notice)", () => {
+  withDir((dir) => {
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      `${SKIP} head of a name\nreal tail (0.5ms) # SKIP\n${SKIP} cr\rinside (0.5ms) # SKIP\n${summaryLines({ tests: 2, skipped: 2 }).join("\n")}\n`,
+    );
+    const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
+    assert.equal(res.rc, 0);
+    // only `real tail` is extracted (fallback shape: first token + name); the
+    // line with a lone CR inside the name does not match at all.
+    assert.equal(
+      res.lines[1],
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Atail",
+    );
+    assert.ok(
+      res.lines.includes(
+        "::notice title=ci-skip-observe mismatch::extracted 1 skip name(s) but the runner summary says skipped=2 -- some skipped cell was not extracted (shape differs? suite-level skip?)",
+      ),
     );
   });
 });
@@ -440,9 +603,13 @@ test("CLI(spawnSync): 실제 프로세스 exit code 0 + 등록 밖 이름이 std
       encoding: "utf8",
     });
     assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-    assert.match(
+    // whole stdout, byte for byte: summary, the one `unregistered` notice,
+    // registry-unseen (the synthetic registry's two entries matched nothing).
+    assert.equal(
       res.stdout,
-      /::notice title=ci-skip-observe unregistered::cli unregistered cell\n/,
+      "::notice title=ci-skip-observe::run 1 [main]: 1 skipped · 0 registered · 1 NOT registered · 2 registry entries unseen · shadow (job result unchanged)\n" +
+        "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (1):%0Acli unregistered cell\n" +
+        "::notice title=ci-skip-observe registry-unseen::2 registry entries matched no skipped cell this run: alpha, beta\n",
     );
   });
 });
@@ -454,9 +621,12 @@ const REAL_REGISTRY_PATH = fileURLToPath(
   new URL("./ci-legit-skips.json", import.meta.url),
 );
 
-test("실제 등록부: 읽히고, 항목은 정확히 7개(id 손글씨 리터럴)이며 각 항목에 사유·근거가 있다", () => {
+test("실제 등록부: 읽히고, 항목은 «정확히» 15개(id 손글씨 리터럴 · 이상/이하 비교 아님)이며 각 항목에 사유·근거·why_ci_cannot·recheck_when 이 있다", () => {
   const reg = loadRegistry(REAL_REGISTRY_PATH);
   assert.equal(reg.ok, true, `registry error: ${reg.error}`);
+  // 1520 §1-2 ⓑ: the registry is EXACTLY this list, in this order. Not
+  // `>= 7`, not "contains": adding, dropping or renaming an entry is a
+  // reviewed diff of this literal.
   assert.deepEqual(
     reg.entries.map((e) => e.id),
     [
@@ -467,12 +637,44 @@ test("실제 등록부: 읽히고, 항목은 정확히 7개(id 손글씨 리터�
       "installed-hooks-same-modules",
       "installed-hooks-second-checkout",
       "installed-precommit-gitleaks-copy",
+      "codex-doctor-baseline",
+      "codex-doctor-override-flip",
+      "codex-doctor-mangled-key",
+      "claude-doctor-autoupdater",
+      "derive-effect-b5-driveless",
+      "hyk468-live-fixture",
+      "hyk501-n11-launcher-dryrun-first",
+      "hyk501-n11-explicit-overrides",
     ],
   );
+  assert.equal(reg.entries.length, 15);
   for (const e of reg.entries) {
     assert.ok(e.reason.length > 10, `${e.id}: reason too short`);
     assert.ok(e.basis.length > 10, `${e.id}: basis too short`);
+    // 1320 §4-1: every entry says WHY the CI job cannot give the missing
+    // thing and WHEN to look again.
+    assert.ok(
+      typeof e.why_ci_cannot === "string" && e.why_ci_cannot.length > 10,
+      `${e.id}: why_ci_cannot missing or too short`,
+    );
+    assert.ok(
+      typeof e.recheck_when === "string" && e.recheck_when.length > 10,
+      `${e.id}: recheck_when missing or too short`,
+    );
   }
+  // the 7 pre-existing match keys are byte-for-byte unchanged
+  assert.deepEqual(
+    reg.entries.slice(0, 7).map((e) => e.name_contains),
+    [
+      "실물: 현재 관제실 dispatch-worker.ps1이 있으면",
+      "(47) real-repo regression guard",
+      "(58) real-repo regression guard",
+      "installed .git/hooks/* also exist with a sane size",
+      "the INSTALLED copies (when present) reference the same modules as the tracked mirror",
+      "the same location-dependent mechanism reproduces against this machine's two REAL checkouts",
+      "the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
+    ],
+  );
 });
 
 test("실제 등록부: 실행기 부재 skip(pwsh · gitleaks · sh)은 등록하지 않는다 -> 등록 밖으로 보인다 (설계 E14 기준)", () => {
@@ -496,11 +698,18 @@ test("실제 등록부: 실행기 부재 skip(pwsh · gitleaks · sh)은 등록�
     const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
     assert.equal(res.rc, 0);
     assert.match(res.lines[0], /3 skipped · 0 registered · 3 NOT registered/);
-    assert.equal(
-      res.lines.filter((l) => l.includes("ci-skip-observe unregistered"))
-        .length,
-      3,
+    // all three executor-absent cells are in the ONE `unregistered` notice
+    // (name cut at 100 chars with `…`, reason cut at 60)
+    const unregistered = res.lines.filter((l) =>
+      l.includes("ci-skip-observe unregistered"),
     );
+    assert.deepEqual(unregistered, [
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (3):" +
+        "%0A⑧ ps1 -- 파서 검증: 실행기 없음 -- pwsh/powershell 이 이 기계에 없다 -- 파서 검증 불가(사유: 실행기 부재)" +
+        "%0ANC-1 gitleaks/attack: a synthetic dummy secret staged for commit -> BLOCKED (protect --staged, loca… -- gitleaks not on PATH" +
+        "%0Ahyk462 bash 의존 시험: POSIX sh 없음 -- POSIX 셸이 없다",
+    ]);
+    assert.ok(!res.lines.some((l) => l.includes("ci-skip-observe registered")));
   });
 });
 
@@ -542,8 +751,169 @@ test("실제 등록부: 정당 skip 7건의 실제 시험 이름 조각이 모�
       ]),
     );
     const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
+    // 7 registered, 0 NOT registered. The registry now has 15 entries, so the
+    // 8 added by 1b are unseen in THIS log (shown by id, 8 = the id cap).
     assert.deepEqual(res.lines, [
-      "::notice title=ci-skip-observe::run 1 [main]: 7 skipped · 7 registered · 0 NOT registered · 0 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe::run 1 [main]: 7 skipped · 7 registered · 0 NOT registered · 8 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe registered::registered skipped cells (7):" +
+        "%0A[control-room-dispatch-worker] 실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip -- control room absent" +
+        "%0A[settings-local-guard-47] (47) real-repo regression guard: the actual enforcement-inventory.json + the actual repo .claude/se… -- settings.local.json absent" +
+        "%0A[settings-local-guard-58] (58) real-repo regression guard: EXPECTED_INJECTED_HOOKS all appear in the actual repo settings.loc… -- settings.local.json absent" +
+        "%0A[installed-hooks-existence] NC-1 install/measurement (environment-conditional): installed .git/hooks/* also exist with a sane s… -- no installed hooks" +
+        "%0A[installed-hooks-same-modules] NC-1 install/measurement (environment-conditional): the INSTALLED copies (when present) reference t… -- no installed hooks" +
+        "%0A[installed-hooks-second-checkout] NC-1 install/measurement (additional, environment-conditional): the same location-dependent mechani… -- no second checkout" +
+        "%0A[installed-precommit-gitleaks-copy] NC-1 gitleaks/measurement (environment-conditional): the INSTALLED pre-commit copy (when present) a… -- no installed hooks",
+      "::notice title=ci-skip-observe registry-unseen::8 registry entries matched no skipped cell this run: codex-doctor-baseline, codex-doctor-override-flip, codex-doctor-mangled-key, claude-doctor-autoupdater, derive-effect-b5-driveless, hyk468-live-fixture, hyk501-n11-launcher-dryrun-first, hyk501-n11-explicit-overrides",
     ]);
+  });
+});
+
+// 1b ⓓ: the skipped cells of the two real CI runs (PR 406 head 5622fc8 and
+// master f02bd1c: "17 skipped · 7 registered · 10 NOT registered", ORCH-158
+// 1302). The 7 registered names are the cells above; of the 10 NOT-registered
+// ones, the names known from the CI notice (5), the local reproduction and the
+// sources are the 8 below. Names are copied from the test sources
+// (hyk379-update-suppress-effect :153/:162/:177/:191, hyk378-derive-effect :334,
+// hyk468-2r-real-reader :128, hyk501-effect :794/:811). HONEST LIMIT: only 8 of
+// the 10 are identified (1302's cell 7 is the already-registered
+// installed-hooks-second-checkout; the code has 2 N11 cells, not 3) -- the log
+// below therefore carries 15 skipped cells, not 17.
+const CI_CELLS_NEW_8 = [
+  [
+    "★근본 행동: `codex doctor --all` WITHOUT the extracted override reports startup update check as true (baseline, before asserting the flip below)",
+    "SKIP_REASON: no `codex` executable found on PATH (expected on CI without codex installed)",
+  ],
+  [
+    "★근본 행동: `codex doctor --all` WITH the exact override extracted from the applied fixture flips startup update check to false",
+    "SKIP_REASON: no `codex` executable found on PATH (expected on CI without codex installed)",
+  ],
+  [
+    "★되돌림 변이 (행동 축): a mangled override key (typo) does NOT flip startup update check to false -- proves the GREEN result above is not vacuous (any -c flag would not do)",
+    "SKIP_REASON: no `codex` executable found on PATH (expected on CI without codex installed)",
+  ],
+  [
+    "★근본 행동: `claude doctor` with DISABLE_AUTOUPDATER=1 (the exact value the applied fixture sets) reports auto-updates disabled by that env var",
+    "SKIP_REASON: no `claude` executable found on PATH (expected on CI without claude installed)",
+  ],
+  [
+    "B5: ★fail-loud on a DRIVE-LESS worktree path -- Join-Path throws 'Cannot find drive' (Linux CI shape, emulated on Windows with an unused drive letter found at runtime); the block must catch it on the launch arm, not crash",
+    "SKIP_REASON: drive letters exist only on Windows; the Linux CI itself is the real drive-less condition and B2's literal already exercises it there",
+  ],
+  [
+    "ⓒ-live 갇힌 실물(라이브 대조, HYK442_LIVE_CODER_MD_PATH 설정 시에만): 동결 픽스처와 별개로 실제 라이브 파일도 여전히 같은 모양·같은 확정값인지 직접 확인한다",
+    "skip: live fixture absent (set HYK442_LIVE_CODER_MD_PATH=<hyk442-blocked-door-1/.harness/coder.md의 절대경로> to enable)",
+  ],
+  [
+    "★N11 (synthetic drive, Windows): the applied memory-gate dry-runs the launcher BEFORE measuring; a non-zero launcher exit ends it with CLOSED_ENGINE_PROFILE_UNRESOLVED, no measurement step in the log, and only non-empty arguments were passed",
+    "SKIP_REASON: the memory-gate synthetic drive needs Windows (state file writing uses Get-CimInstance / Get-Counter)",
+  ],
+  [
+    "N11 (synthetic drive, Windows): explicit -Model/-Effort/-Engine reach the launcher dry-run; nothing explicit means nothing passed",
+    "SKIP_REASON: the memory-gate synthetic drive needs Windows (state file writing uses Get-CimInstance / Get-Counter)",
+  ],
+];
+const CI_CELLS_OLD_7 = [
+  [
+    "실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip",
+    "control room absent",
+  ],
+  [
+    "(47) real-repo regression guard: the actual enforcement-inventory.json + the actual repo .claude/settings.local.json agree (report-style-guard drift closed, HYK-160 라이더ⓐ)",
+    "settings.local.json absent",
+  ],
+  [
+    "(58) real-repo regression guard: EXPECTED_INJECTED_HOOKS all appear in the actual repo settings.local.json + user-level settings.json (both real files, additive check against live wiring)",
+    "settings.local.json absent",
+  ],
+  [
+    "NC-1 install/measurement (environment-conditional): installed .git/hooks/* also exist with a sane size, when this checkout has them installed",
+    "no installed hooks",
+  ],
+  [
+    "NC-1 install/measurement (environment-conditional): the INSTALLED copies (when present) reference the same modules as the tracked mirror",
+    "no installed hooks",
+  ],
+  [
+    "NC-1 install/measurement (additional, environment-conditional): the same location-dependent mechanism reproduces against this machine's two REAL checkouts -- corroborates, does not replace, the synthetic proof above",
+    "no second checkout",
+  ],
+  [
+    "NC-1 gitleaks/measurement (environment-conditional): the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
+    "no installed hooks",
+  ],
+];
+
+function ciLog(cells) {
+  return spec([
+    ...cells.map(([name, reason]) => skipLine(name, reason)),
+    ...summaryLines({ tests: 1452, skipped: cells.length }),
+  ]);
+}
+
+test("1b ⓓ: 이번 CI 런의 skip 칸 이름(옛 7 + 새 8 = 15칸)을 합성 spec 로그로 넣으면 «0 NOT registered · 0 registry entries unseen» 이고 등록 안 notice 에 15줄이 다 있다", () => {
+  withDir((dir) => {
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      ciLog([...CI_CELLS_OLD_7, ...CI_CELLS_NEW_8]),
+    );
+    const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
+    assert.equal(res.rc, 0);
+    assert.equal(res.lines.length, 2, res.lines.join("\n"));
+    assert.equal(
+      res.lines[0],
+      "::notice title=ci-skip-observe::run 1 [main]: 15 skipped · 15 registered · 0 NOT registered · 0 registry entries unseen · shadow (job result unchanged)",
+    );
+    const body = res.lines[1]
+      .slice("::notice title=ci-skip-observe registered::".length)
+      .split("%0A");
+    assert.equal(body.length, 16); // header + 15
+    assert.equal(body[0], "registered skipped cells (15):");
+    // the 8 added ids appear, in log order, each on its own line
+    assert.deepEqual(
+      body.slice(8).map((l) => l.slice(0, l.indexOf("]") + 1)),
+      [
+        "[codex-doctor-baseline]",
+        "[codex-doctor-override-flip]",
+        "[codex-doctor-mangled-key]",
+        "[claude-doctor-autoupdater]",
+        "[derive-effect-b5-driveless]",
+        "[hyk468-live-fixture]",
+        "[hyk501-n11-launcher-dryrun-first]",
+        "[hyk501-n11-explicit-overrides]",
+      ],
+    );
+    // `DISABLE_AUTOUPDATER=1` is shown as `[filtered]` (scrubName treats
+    // `NAME=value` as a possible secret) -- matching used the RAW name.
+    assert.equal(
+      body[11],
+      "[claude-doctor-autoupdater] ★근본 행동: `claude doctor` with [filtered] (the exact value the applied fixture sets) reports auto-upd… -- SKIP_REASON: no `claude` executable found on PATH (expected…",
+    );
+  });
+});
+
+test("1b ⓓ 변이: 새 8칸 중 N11 두 칸의 이름이 코드와 어긋나면(Windows -> Linux) «2 NOT registered» 로 보인다 — 이름 틀림이 조용히 등록으로 넘어가지 않는다", () => {
+  withDir((dir) => {
+    const typoed = CI_CELLS_NEW_8.map(([name, reason]) => [
+      name.replace("(synthetic drive, Windows)", "(synthetic drive, Linux)"),
+      reason,
+    ]);
+    writeLog(dir, "full-runner-1.log", ciLog([...CI_CELLS_OLD_7, ...typoed]));
+    const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
+    assert.equal(
+      res.lines[0],
+      "::notice title=ci-skip-observe::run 1 [main]: 15 skipped · 13 registered · 2 NOT registered · 2 registry entries unseen · shadow (job result unchanged)",
+    );
+    assert.equal(
+      res.lines[1],
+      "::notice title=ci-skip-observe unregistered::NOT-registered skipped cells (2):" +
+        "%0A★N11 (synthetic drive, Linux): the applied memory-gate dry-runs the launcher BEFORE measuring; a no… -- SKIP_REASON: the memory-gate synthetic drive needs Windows …" +
+        "%0AN11 (synthetic drive, Linux): explicit -Model/-Effort/-Engine reach the launcher dry-run; nothing e… -- SKIP_REASON: the memory-gate synthetic drive needs Windows …",
+    );
+    assert.ok(
+      res.lines.includes(
+        "::notice title=ci-skip-observe registry-unseen::2 registry entries matched no skipped cell this run: hyk501-n11-launcher-dryrun-first, hyk501-n11-explicit-overrides",
+      ),
+    );
   });
 });
