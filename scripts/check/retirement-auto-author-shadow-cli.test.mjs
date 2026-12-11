@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { spawnSync, execFileSync } from "node:child_process";
 import { buildShadowLine } from "./retirement-auto-author-shadow-cli.mjs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const CHECK_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = join(CHECK_DIR, "retirement-auto-author-shadow-cli.mjs");
@@ -525,4 +527,371 @@ test("HYK-412 2R: 다른 CWD(os.tmpdir() 자신)에서 CLI를 실행해도 JUDGE
     rmSync(sideDir, { recursive: true, force: true });
     cleanupLinkedWorktreeFixture(fixture);
   }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-1 (책임자 판정 0922 §3 ⓐ·ⓒ) -- 결선 그림자:
+// 문이 열린 라운드(AUTHORIZED_DRAFT)의 JUDGED 줄 «끝»에
+// `would-author reason=<code|none> confirmed=<true|false> via=<...>` 가
+// 덧붙는다. 기대 문자열은 전부 이 시험 안에 손으로 적은 값이다(프로덕션
+// 함수로 만들지 않는다). 합성 .harness · 합성 결과/task 파일만 쓴다.
+// ---------------------------------------------------------------------------
+
+const AAS_LABEL = "HYK-419-AAS-1";
+const AAS_DONE_AT = "2026-09-03 20:00:00 KST";
+const AAS_SUCCESSOR = "HYK-419-next-1";
+const AAS_HAND_PREFIX = `retire-author-shadow: JUDGED reason=AUTHORIZED_DRAFT label=${AAS_LABEL} (shadow -- 아무것도 차단하지 않음)`;
+const AAS_CLOSED_LINE = `retire-author-shadow: JUDGED reason=GATE_CLOSED label=${AAS_LABEL} (shadow -- 아무것도 차단하지 않음)`;
+const AAS_VIA_CONFIRMED = "confirmRetirementBlockReason";
+
+function sha256Of(text) {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function makeGateOpenFixture(prefix) {
+  const harnessDir = tmpDir(`${prefix}-h-`);
+  const sideDir = tmpDir(`${prefix}-s-`);
+  mkdirSync(join(harnessDir, "rounds"), { recursive: true });
+  const ledgerPath = join(sideDir, "ledger.json");
+  const receiptPath = join(sideDir, "receipts.jsonl");
+  writeFileSync(
+    ledgerPath,
+    JSON.stringify({
+      schema_version: "admission-ledger/v1",
+      epoch: "2026-01-01T00:00:00.000Z",
+      reservations: {
+        [AAS_LABEL]: {
+          status: "ACTIVE",
+          admitted_at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    receiptPath,
+    `${JSON.stringify({ role: "coder", harness_task_label: AAS_LABEL })}\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(harnessDir, "rounds", "coder-task-r1.md"),
+    `task_id: ${AAS_LABEL}\n`,
+    "utf8",
+  );
+  return { harnessDir, sideDir, ledgerPath, receiptPath };
+}
+
+function cleanupGateOpenFixture(fx) {
+  rmSync(fx.harnessDir, { recursive: true, force: true });
+  rmSync(fx.sideDir, { recursive: true, force: true });
+}
+
+function withFixtureEnv(fx, fn) {
+  const prior = {
+    ADMISSION_LEDGER_PATH: process.env.ADMISSION_LEDGER_PATH,
+    DISPATCH_RECEIPT_PATH: process.env.DISPATCH_RECEIPT_PATH,
+  };
+  process.env.ADMISSION_LEDGER_PATH = fx.ledgerPath;
+  process.env.DISPATCH_RECEIPT_PATH = fx.receiptPath;
+  try {
+    return fn();
+  } finally {
+    for (const key of Object.keys(prior)) {
+      if (prior[key] === undefined) delete process.env[key];
+      else process.env[key] = prior[key];
+    }
+  }
+}
+
+function gateOpenLine(fx, { resultText, taskText, successor = AAS_SUCCESSOR }) {
+  if (resultText !== undefined) {
+    writeFileSync(join(fx.harnessDir, "coder.md"), resultText, "utf8");
+  }
+  if (taskText !== undefined) {
+    writeFileSync(join(fx.harnessDir, "coder-task.md"), taskText, "utf8");
+  }
+  return withFixtureEnv(fx, () =>
+    buildShadowLine({
+      role: "coder",
+      taskId: AAS_LABEL,
+      harnessDir: fx.harnessDir,
+      doneAt: AAS_DONE_AT,
+      successorLabel: successor,
+    }),
+  );
+}
+
+function aasSuffix(reason, confirmed, via) {
+  return ` would-author reason=${reason} confirmed=${confirmed} via=${via}`;
+}
+
+const AAS_DONE_OK = ">>> DONE: CODER @ 2026-09-03 20:00:00 KST\n";
+
+// 결과 파일의 지문과 영수증 바이트의 sha256 까지 맞는 «거부 기록» 한 벌을
+// 합성한다(relay-handshake.mjs 가 쓰는 모양과 같다 -- 프로덕션 writer 는
+// 부르지 않는다).
+function writeRefusalFixture(fx, resultText, { tamperReceipt = false } = {}) {
+  mkdirSync(join(fx.harnessDir, "receipts"), { recursive: true });
+  const receiptBody = JSON.stringify({
+    runner_exit: 1,
+    head_commit: "b".repeat(40),
+  });
+  writeFileSync(
+    join(fx.harnessDir, "runner-receipt-run1.json"),
+    receiptBody,
+    "utf8",
+  );
+  const refusal = {
+    label: AAS_LABEL,
+    role: "coder",
+    blockReasonCode: "CONSUMPTION_REFUSED_RUNNER_CONTRACT",
+    resultFingerprintSha256: sha256Of(resultText),
+    receipts: [
+      {
+        path: "runner-receipt-run1.json",
+        sha256: sha256Of(receiptBody),
+        runner_exit: 1,
+        head_commit: "b".repeat(40),
+      },
+    ],
+    reason: "synthetic",
+    recordedAt: "2026-09-03T11:00:00.000Z",
+  };
+  writeFileSync(
+    join(
+      fx.harnessDir,
+      "receipts",
+      `coder-runner-contract-refused-${AAS_LABEL}.json`,
+    ),
+    JSON.stringify(refusal, null, 2),
+    "utf8",
+  );
+  if (tamperReceipt) {
+    writeFileSync(
+      join(fx.harnessDir, "runner-receipt-run1.json"),
+      JSON.stringify({ runner_exit: 0, head_commit: "b".repeat(40) }),
+      "utf8",
+    );
+  }
+}
+
+test("HYK-419-aas ⓒ 바이트 무변: 문이 열린 줄은 «이전 판과 같은 앞부분 + 끝에 덧붙인 칸»이고, 닫힌 문 줄은 한 바이트도 안 바뀐다", () => {
+  const fx = makeGateOpenFixture("aas-bytes");
+  try {
+    const open = gateOpenLine(fx, {
+      resultText: ">>> DONE: CODER @ not-a-time\n",
+    });
+    assert.equal(
+      open,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.ok(open.startsWith(AAS_HAND_PREFIX), "앞부분 바이트 무변");
+    assert.equal(open.includes("\n"), false);
+    // 같은 라운드에서 후속 이름표만 없으면 문이 닫힌다(실제 relay 호출 모양과
+    // 같다 -- 이 판 이전과 같은 출력이어야 한다).
+    const closed = gateOpenLine(fx, {
+      resultText: ">>> DONE: CODER @ not-a-time\n",
+      successor: null,
+    });
+    assert.equal(closed, AAS_CLOSED_LINE);
+    assert.equal(closed.includes("would-author"), false);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ DONE_TIMESTAMP_NOT_PARSEABLE: 파일 사실이 참이면 confirmed=true, 사실이 아니면 confirmed=false", () => {
+  const fx = makeGateOpenFixture("aas-ts");
+  try {
+    assert.equal(
+      gateOpenLine(fx, { resultText: ">>> DONE: CODER @ not-a-time\n" }),
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.equal(
+      gateOpenLine(fx, { resultText: AAS_DONE_OK }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ DONE_PREDATES_DROPPED_AT: done < dropped_at 이면 true, 파일을 바꿔 done >= dropped_at 이면 false", () => {
+  const fx = makeGateOpenFixture("aas-predates");
+  try {
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: AAS_DONE_OK,
+        taskText: "task_id: x\ndropped_at: 2026-09-03 21:00 KST\n",
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_PREDATES_DROPPED_AT", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: AAS_DONE_OK,
+        taskText: "task_id: x\ndropped_at: 2026-09-03 19:00 KST\n",
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ DONE_PREDATES_DROPPED_AT: task 파일에 dropped_at 줄이 둘이면(주석/따옴표 위조 덧붙임 흉내) 고르지 않고 false", () => {
+  const fx = makeGateOpenFixture("aas-predates-two");
+  try {
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: AAS_DONE_OK,
+        taskText:
+          "dropped_at: 2026-09-03 19:00 KST\n<!--\ndropped_at: 2026-09-03 21:00 KST\n-->\n",
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ CONSUMPTION_REFUSED_RUNNER_CONTRACT: 거부 기록·영수증이 live 파일로 맞으면 true, 영수증 바이트를 바꾸면 false", () => {
+  const fx = makeGateOpenFixture("aas-refused");
+  try {
+    writeFileSync(join(fx.harnessDir, "coder.md"), AAS_DONE_OK, "utf8");
+    writeRefusalFixture(fx, AAS_DONE_OK);
+    assert.equal(
+      gateOpenLine(fx, {}),
+      `${AAS_HAND_PREFIX}${aasSuffix("CONSUMPTION_REFUSED_RUNNER_CONTRACT", true, AAS_VIA_CONFIRMED)}`,
+    );
+    writeRefusalFixture(fx, AAS_DONE_OK, { tamperReceipt: true });
+    assert.equal(
+      gateOpenLine(fx, {}),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ 위조 흉내: 결과 파일에 사유 낱말만 적고 사실은 거짓이면 confirmed=false(낱말은 입력이 아니다)", () => {
+  const fx = makeGateOpenFixture("aas-forged");
+  try {
+    // 사유 낱말만 적었다: DONE 표지 0개처럼 보이게 쓰되 원장은 ACTIVE(좌석
+    // 소실이 아님) · 거부 기록 없음 · dropped_at 없음 -> 사실은 전부 거짓.
+    const forged =
+      "AUTHOR_SEAT_LOST_BEFORE_STAMP CONSUMPTION_REFUSED_RUNNER_CONTRACT DONE_TIMESTAMP_NOT_PARSEABLE\n";
+    assert.equal(
+      gateOpenLine(fx, { resultText: forged }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓓ 사람 판단 사유(DONE_REWRITE_LOCKED·TASK_CONTRACT_PROHIBITS_REPAIR)만 해당하는 라운드는 reason=none", () => {
+  const fx = makeGateOpenFixture("aas-human");
+  try {
+    const humanOnly = `${AAS_DONE_OK}DONE_REWRITE_LOCKED TASK_CONTRACT_PROHIBITS_REPAIR\n`;
+    assert.equal(
+      gateOpenLine(fx, { resultText: humanOnly }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓑ 후보가 둘 이상 참이면 고르지 않는다(reason=none via=ambiguous)", () => {
+  const fx = makeGateOpenFixture("aas-ambiguous");
+  try {
+    writeFileSync(join(fx.harnessDir, "coder.md"), AAS_DONE_OK, "utf8");
+    writeRefusalFixture(fx, AAS_DONE_OK);
+    assert.equal(
+      gateOpenLine(fx, {
+        taskText: "dropped_at: 2026-09-03 21:00 KST\n",
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "ambiguous")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓐ RUNNER_GREEN_UNREACHABLE_AT_HEAD 는 재확인 가능 집합 소속이지만 그림자 입력으로 닿을 수 없다: 완벽한 live 영수증이 있어도 후보가 되지 않는다", () => {
+  const fx = makeGateOpenFixture("aas-runner-green");
+  try {
+    const head = "c".repeat(40);
+    writeFileSync(
+      join(fx.harnessDir, "runner-receipt-run1.json"),
+      JSON.stringify({ head_commit: head, runner_exit: 1 }),
+      "utf8",
+    );
+    assert.equal(
+      gateOpenLine(fx, { resultText: `head_commit: ${head}\n${AAS_DONE_OK}` }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas CLI 서브프로세스: 문이 열린 라운드도 exit 0 · 정확히 한 줄 · 손으로 적은 기대 줄과 같다", () => {
+  const fx = makeGateOpenFixture("aas-cli");
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      ">>> DONE: CODER @ not-a-time\n",
+      "utf8",
+    );
+    const res = spawnSync(
+      process.execPath,
+      [CLI_PATH, "coder", AAS_LABEL, fx.harnessDir, AAS_DONE_AT, AAS_SUCCESSOR],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ADMISSION_LEDGER_PATH: fx.ledgerPath,
+          DISPATCH_RECEIPT_PATH: fx.receiptPath,
+        },
+      },
+    );
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    assert.equal(
+      res.stdout,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}\n`,
+    );
+    // 후속 이름표 인자가 없으면(relay-handshake 가 실제로 스폰하는 4인자
+    // 모양) 이 판 이전과 같은 닫힌 문 줄이다.
+    const closed = spawnSync(
+      process.execPath,
+      [CLI_PATH, "coder", AAS_LABEL, fx.harnessDir, AAS_DONE_AT],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ADMISSION_LEDGER_PATH: fx.ledgerPath,
+          DISPATCH_RECEIPT_PATH: fx.receiptPath,
+        },
+      },
+    );
+    assert.equal(closed.status, 0, `stderr: ${closed.stderr}`);
+    assert.equal(closed.stdout, `${AAS_CLOSED_LINE}\n`);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-aas ⓑ 이 CLI 는 작성기를 import 하지도 부르지도 않는다(소스 글자 대조)", () => {
+  // 따옴표 문자열 안에 작성기 이름이 있으면(정적 import · 동적 import · spawn
+  // 인자 어느 모양이든) 호출 경로가 생긴 것이다. 주석 속 이름은 호출이 아니다.
+  const quotedWriterRef =
+    /["'`][^"'`\n]*retirement-record-writer[^"'`\n]*["'`]/;
+  const src = readFileSync(CLI_PATH, "utf8");
+  assert.equal(quotedWriterRef.test(src), false);
+  const sharedSrc = readFileSync(
+    join(CHECK_DIR, "retirement-block-reason-shared.mjs"),
+    "utf8",
+  );
+  assert.equal(quotedWriterRef.test(sharedSrc), false);
 });
