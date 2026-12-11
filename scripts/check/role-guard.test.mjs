@@ -878,7 +878,36 @@ test("(49) CLI: MultiEdit / NotebookEdit (notebook_path) of the cap file are als
 // file) — the legit-write table below shows that this does not catch
 // unrelated writes.
 
-const IS_WIN = process.platform === "win32";
+// ROLE_GUARD_TEST_FORCE_NON_WIN=1 makes THIS FILE take its non-Windows branch
+// on a Windows machine (review aid for HYK-474 round 4: it shows which cells
+// are declared skips and runs the Linux substitute inputs). It only changes
+// which cells / inputs the test file picks; the production hook still runs
+// with the real platform, so it is not a Linux run.
+const IS_WIN =
+  process.platform === "win32" &&
+  process.env.ROLE_GUARD_TEST_FORCE_NON_WIN !== "1";
+// A spelling that only exists on Windows is not another NAME of the same file
+// elsewhere: on Linux/macOS it is an ordinary (never-existing) file name, so a
+// cell whose whole meaning is such a spelling is a declared skip there (never
+// a silent empty pass). The same meaning -- one real file reached under
+// another name, decided by the file identity -- is run on Linux by the
+// substitute inputs in capSpellings (symlink, '..', './', '//', case) and by
+// cells (54) (symlink) and (63) (hard link).
+const WIN_ONLY_REASON =
+  "Windows-only path spelling (long-path / device prefix, UNC, 8.3 short name, junction, drive letter): on Linux/macOS these are ordinary file names, not another name of the same file, so there is no identity to compare; the same meaning is run on Linux with substitute inputs in (51)/(52) (symlink, '..', './', '//', case) and in (54) (symlink) and (63) (hard link)";
+// First line of a cell whose whole meaning is a Windows-only spelling: off
+// Windows it marks the cell as a declared skip (with the reason above) and
+// returns true, so the cell body is not run.
+function skipOffWindows(t) {
+  if (IS_WIN) return false;
+  t.skip(WIN_ONLY_REASON);
+  return true;
+}
+// Linux/macOS only: states the part of a cell that has no meaning there as a
+// skipped cell. Not registered on Windows, so the Windows cell list is unchanged.
+function declareWinOnlySkip(name) {
+  if (!IS_WIN) test(name, { skip: WIN_ONLY_REASON }, () => {});
+}
 const CAP_LEAF_FILE = "concurrency-cap.json";
 const UNRESOLVED_TEXT = "could not be resolved to a real path";
 
@@ -916,6 +945,15 @@ function withLongRepo(fn) {
     writeFileSync(join(dir, "other", CAP_LEAF_FILE), "{}");
     writeFileSync(join(other, "scripts/supervisor", CAP_LEAF_FILE), "{}");
     writeFileSync(join(other, "notes.txt"), "x");
+    if (!IS_WIN) {
+      // Linux/macOS substitute spelling (see capSpellings): a hard link is
+      // the one alias only the file identity can see (no spelling of the NAME
+      // reveals it). Not created on Windows, whose fixture stays unchanged.
+      linkSync(
+        join(dir, "scripts/supervisor", CAP_LEAF_FILE),
+        join(dir, "other/hard-link-of-cap.txt"),
+      );
+    }
     symlinkSync(
       join(dir, "scripts/supervisor"),
       join(dir, "alias"),
@@ -952,20 +990,42 @@ function capSpellings(dir) {
     orchInside,
   });
   if (!IS_WIN) {
-    // Linux/macOS: the Windows forms are ordinary (never-existing) names there,
-    // so they are not the cap file; the junction alias is the one real alias.
+    // Linux/macOS: the Windows spellings are not run here (declared skips
+    // (51-win) / (52-win)). The aliases this platform really has run instead,
+    // all of them the cap file (`same`) and all of them inside the repo root
+    // for the unchanged shared normalizer (`orchInside`): a symlink alias of
+    // the folder, '..', './', '//' (the OS resolves each to the cap file's
+    // identity), a hard link (only the identity sees it) and a different case
+    // (the OS says "same file" on a
+    // case-insensitive volume; on a case-sensitive one it is another, absent
+    // name that the round-2 name judgement still denies, fail-closed).
     return [
-      spec("long-prefix", `\\\\?\\${back}${tail}`, false, false),
-      spec("device-prefix", `\\\\.\\${back}${tail}`, false, false),
-      spec("unc-local", `\\\\localhost\\C$${back}${tail}`, false, false),
+      { ...junction, label: "alias(symlink)" },
       spec(
-        "8.3-root",
-        `${back}\\scripts\\supervisor\\CONCUR~1.JSO`,
-        false,
+        "dot-dot",
+        `${dir}/scripts/check/../supervisor/${CAP_LEAF_FILE}`,
+        true,
         true,
       ),
-      spec("8.3-leaf", `${back}\\scripts\\SUPERV~1\\CONCUR~1.JSO`, false, true),
-      junction,
+      spec(
+        "dot-slash",
+        `${dir}/scripts/./supervisor/${CAP_LEAF_FILE}`,
+        true,
+        true,
+      ),
+      spec(
+        "double-slash",
+        `${dir}/scripts//supervisor//${CAP_LEAF_FILE}`,
+        true,
+        true,
+      ),
+      spec(
+        "case",
+        `${dir}/Scripts/Supervisor/Concurrency-Cap.JSON`,
+        true,
+        true,
+      ),
+      spec("hard-link", `${dir}/other/hard-link-of-cap.txt`, true, true),
     ];
   }
   const drive = back[0];
@@ -1013,12 +1073,12 @@ test("(50) the volume's 8.3 name generation is measured first: an 8.3 cell uses 
       }
     } else {
       assert.deepEqual(labels, [
-        "long-prefix",
-        "device-prefix",
-        "unc-local",
-        "8.3-root",
-        "8.3-leaf",
-        "alias(junction)",
+        "alias(symlink)",
+        "dot-dot",
+        "dot-slash",
+        "double-slash",
+        "case",
+        "hard-link",
       ]);
     }
   });
@@ -1080,7 +1140,17 @@ test("(52) CLI: known role ORCH + the same five spellings stays exactly as befor
   });
 });
 
-test("(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share) are the cap file too", () => {
+// Linux/macOS only: the Windows-only spellings of (51) / (52) (long-prefix,
+// device-prefix, local UNC, 8.3 root, 8.3 leaf) as declared skips.
+declareWinOnlySkip(
+  "(51-win) CLI: the cap file spelled the Windows-only ways (long-prefix, device-prefix, local UNC, 8.3 root, 8.3 leaf) -> exit 2 with the SAME-FILE reason (Windows only; on Linux/macOS (51) runs the substitute inputs)",
+);
+declareWinOnlySkip(
+  "(52-win) CLI: known role ORCH + the Windows-only spellings stays exactly as before (Windows only; on Linux/macOS (52) runs the substitute inputs)",
+);
+
+test("(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share) are the cap file too", (t) => {
+  if (skipOffWindows(t)) return;
   withLongRepo((dir) => {
     const back = dir.replace(/\//g, "\\");
     const drive = back[0];
@@ -1110,8 +1180,9 @@ test("(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost
       }
     }
     // Linux/macOS: those spellings are not forms of a local path there, so the
-    // list above is empty by design (not skipped): the platform-neutral alias
-    // forms are in (51) (junction) and the legit table below.
+    // whole cell is a declared skip (skipOffWindows); the platform-neutral
+    // alias forms are in (51) (symlink, '..', './', '//', case), (54) and the
+    // legit table below.
     assert.equal(forms.length, IS_WIN ? 8 : 0);
   });
 });
@@ -1283,7 +1354,8 @@ test("(57) fail closed: a target that cannot be resolved to a real path is treat
   });
 });
 
-test("(58) fail closed, forms that cannot be mapped to a local path are judged by name: cap file name or an 8.3-looking segment -> denied; ordinary names -> allowed", () => {
+test("(58) fail closed, forms that cannot be mapped to a local path are judged by name: cap file name or an 8.3-looking segment -> denied; ordinary names -> allowed", (t) => {
+  if (skipOffWindows(t)) return;
   withLongRepo((dir) => {
     const denied = IS_WIN
       ? [
@@ -1758,7 +1830,8 @@ function assertRow(dir, row) {
   }
 }
 
-test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged", () => {
+test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged", (t) => {
+  if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r1 } = reviewRows(dir, other);
     assert.equal(r1.length, IS_WIN ? 12 : 0);
@@ -1766,7 +1839,8 @@ test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'ano
   });
 });
 
-test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged", () => {
+test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged", (t) => {
+  if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2cap } = reviewRows(dir, other);
     assert.equal(r2cap.length, IS_WIN ? 15 : 0);
@@ -1774,7 +1848,8 @@ test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N1
   });
 });
 
-test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged", () => {
+test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged", (t) => {
+  if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2dev } = reviewRows(dir, other);
     assert.equal(r2dev.length, IS_WIN ? 12 : 0);
@@ -1782,7 +1857,8 @@ test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot
   });
 });
 
-test("(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check", () => {
+test("(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check", (t) => {
+  if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2ctl } = reviewRows(dir, other);
     assert.equal(r2ctl.length, IS_WIN ? 4 : 0);
