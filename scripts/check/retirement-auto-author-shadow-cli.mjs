@@ -28,8 +28,12 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { assembleAutoAuthorFacts } from "./retirement-auto-author-facts.mjs";
-import { evaluateAutoAuthorAuthorization } from "./retirement-auto-author-core.mjs";
+import {
+  evaluateAutoAuthorAuthorization,
+  AUTO_AUTHOR_STATE,
+} from "./retirement-auto-author-core.mjs";
 import { PERSISTENT_LEDGER_POINTER_FILENAME } from "./ledger-pointer-shared.mjs";
+import { recheckBlockReasonForAutoAuthorShadow } from "./retirement-block-reason-shared.mjs";
 
 // HYK-412 1R -- 이 CLI는 relay-handshake.mjs가 `env`를 명시로 넘기지 않고
 // 스폰하는데(부모 환경을 상속), 그 환경변수(ADMISSION_LEDGER_PATH/
@@ -243,7 +247,34 @@ function relabelUnresolvedPathReason(code, { ledgerPath, receiptPath }) {
   return code;
 }
 
-export function buildShadowLine({ role, taskId, harnessDir, doneAt }) {
+// HYK-419-autoauthor-shadow-1 (책임자 판정 0922 §3 ⓐ·ⓒ) -- «결선 한 자리».
+// 그림자 판정이 AUTHORIZED_DRAFT(= hyk412 문이 열린 라운드)일 때만, 기계
+// 재확인 가능한 사유를 live 파일로 «다시» 재서 줄 «끝»에 덧붙인다. 코어
+// 초안(blockReasonCode = null)과 HUMAN_REQUIRED_FIELDS 는 그대로고, 이
+// 함수는 작성기를 부르지 않는다 -- 기록만이다(실제 작성은 다음 라운드의
+// 표지 뒤). 재확인이 예외를 던져도 «JUDGED 줄 앞부분»을 건드리지 않도록
+// 이 덧붙임만 자체 try/catch 로 싼다.
+function buildWouldAuthorSuffix({ role, taskId, harnessDir, ledgerPath }) {
+  try {
+    const recheck = recheckBlockReasonForAutoAuthorShadow({
+      role,
+      harnessTaskLabel: taskId,
+      harnessDir,
+      ledgerPath,
+    });
+    return ` would-author reason=${recheck.reason} confirmed=${recheck.confirmed} via=${recheck.via}`;
+  } catch {
+    return " would-author reason=none confirmed=false via=error";
+  }
+}
+
+export function buildShadowLine({
+  role,
+  taskId,
+  harnessDir,
+  doneAt,
+  successorLabel,
+}) {
   try {
     const ledgerPath = resolveLedgerPathForShadow(harnessDir);
     const receiptPath = resolveReceiptPathForShadow(harnessDir);
@@ -254,6 +285,7 @@ export function buildShadowLine({ role, taskId, harnessDir, doneAt }) {
       ledgerPath,
       receiptPath,
       recordedAt: doneAt,
+      successorLabelForRecord: successorLabel ?? null,
     });
     if (!assembled.ok) {
       const reason = relabelUnresolvedPathReason(assembled.code, {
@@ -263,7 +295,9 @@ export function buildShadowLine({ role, taskId, harnessDir, doneAt }) {
       return `retire-author-shadow: ASSEMBLE_FAILED reason=${reason} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
     }
     const verdict = evaluateAutoAuthorAuthorization(assembled.facts);
-    return `retire-author-shadow: JUDGED reason=${verdict.state} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+    const judgedLine = `retire-author-shadow: JUDGED reason=${verdict.state} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+    if (verdict.state !== AUTO_AUTHOR_STATE.AUTHORIZED_DRAFT) return judgedLine;
+    return `${judgedLine}${buildWouldAuthorSuffix({ role, taskId, harnessDir, ledgerPath })}`;
   } catch (err) {
     return `retire-author-shadow: OBSERVATION_ERROR reason=${err.message} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
   }
@@ -275,7 +309,9 @@ if (
     .replace(/\\/g, "/")
     .endsWith("scripts/check/retirement-auto-author-shadow-cli.mjs")
 ) {
-  const [, , role, taskId, harnessDir, doneAt] = process.argv;
-  console.log(buildShadowLine({ role, taskId, harnessDir, doneAt }));
+  const [, , role, taskId, harnessDir, doneAt, successorLabel] = process.argv;
+  console.log(
+    buildShadowLine({ role, taskId, harnessDir, doneAt, successorLabel }),
+  );
   process.exit(0);
 }
