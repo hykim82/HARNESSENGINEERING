@@ -19,9 +19,11 @@ import {
   writeFileSync,
   readFileSync,
   readdirSync,
+  existsSync,
+  statSync,
   rmSync,
 } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -36,6 +38,7 @@ import {
   parseKstTimestamp,
 } from "./relay-handshake.mjs";
 import { RELAY_HANDSHAKE_STATIC_SIBLINGS } from "./relay-handshake-fixture-siblings.mjs";
+import { isolatedChildEnv } from "./admission-ledger-env-isolation.mjs";
 
 // HYK-414 1R -- 이 파일의 모든 픽스처는 절대시각(dropped_at 06:00 /
 // finished_at 06:09:00 / DONE 06:10:00, 전부 2026-09-01 KST)을 쓴다.
@@ -1243,6 +1246,19 @@ test("HYK-510 2R a: 공용 임시 폴더 루트에 진짜 `.git` 저장소 + `.h
       HYK510_HOSTILE_TMP_CHILD: "1",
     };
     delete childEnv.NODE_TEST_CONTEXT;
+    // 합성 TMP 주입이 «실제로 먹는다»는 증거(HYK-510 2R 2R · 변이 «주입 제거» 를 가르는 줄): 같은
+    // env 로 뜬 자식 node 가 보는 os.tmpdir() 이 적대 TMP 다(win32 = TEMP/TMP · POSIX = TMPDIR).
+    // 주입이 빠지면 자식 시험은 실제 임시 폴더에서 돌아 아래 «새로 생긴 것 0» 이 공허해진다.
+    const tmpProbe = spawnSync(
+      process.execPath,
+      ["-e", "process.stdout.write(require('node:os').tmpdir())"],
+      { encoding: "utf8", env: childEnv },
+    );
+    assert.equal(
+      tmpProbe.stdout,
+      hostile,
+      "합성 TMP 주입이 자식에 먹지 않았다",
+    );
     const r = spawnSync(
       process.execPath,
       [
@@ -1256,11 +1272,157 @@ test("HYK-510 2R a: 공용 임시 폴더 루트에 진짜 `.git` 저장소 + `.h
     );
     const out = `${r.stdout}\n${r.stderr}`;
     assert.equal(r.status, 0, out);
-    assert.match(r.stdout, /^# tests 2$/m, out);
+    // HYK-510 2R 2R(판정 0312 §6-2): 요약 줄 `# tests N` 은 단언하지 않는다 -- 이름 필터로 걸러진
+    // 칸을 Node >= 22 는 출력에서 빼고(`# tests 2`) Node 20(CI)은 skip 으로 세어(`# tests <파일
+    // 전체 칸 수>`) 판마다 모양이 다르다. 두 판에서 같은 것만 본다: 실행된(SKIP 아닌) `ok` 줄
+    // 이름 둘 · `not ok` 0 · `# pass 2` · `# fail 0`.
+    const tap = parseTapTopLevel(r.stdout);
+    assert.deepEqual(tap.notOk, [], out);
+    assert.equal(tap.executedOk.length, 2, out);
+    assert.ok(
+      tap.executedOk.some((n) => n.includes("(rr-ok)")),
+      out,
+    );
+    assert.ok(
+      tap.executedOk.some((n) => n.includes("(rr-d)")),
+      out,
+    );
     assert.match(r.stdout, /^# pass 2$/m, out);
     assert.match(r.stdout, /^# fail 0$/m, out);
     assert.deepEqual(readdirSync(hostile).sort(), before);
   } finally {
     rmSync(hostile, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 2R(판정 0312 §6-2 · 검토 1R 변이 M4) -- 합성 루트 `.git` 경계 칸(1/1).
+// 경계(위 SYNTHETIC_PARENT/.git)를 빼면 프로덕션의 «저장소 루트 찾기»(findGitEntry)가 합성 부모
+// «밖»(<TMP>/.git · 조상 `.git`)까지 올라가며 확인한다. «밖에 진짜 `.git` 이 있느냐»는 기계마다
+// 달라서 결과(출력)만 봐서는 경계 유무가 가려지지 않는다 -- 그래서 «탐침 자체»를 센다: 자식(합성
+// 픽스처의 harnessDir 에서 그림자 관측 CLI 를 실제로 구동)에 `NODE_OPTIONS=--import=<추적기>` 를
+// 주어 `.git` 이름으로 끝나는 경로에 대한 existsSync/statSync/lstatSync 호출을 로그로 남기게 하고,
+// 전부가 합성 부모 안인지 본다. 경계 있음 = 탐색이 SYNTHETIC_PARENT/.git 에서 멈춤(밖 0) · 경계
+// 없음 = 합성 부모 위로 올라감(밖 >= 1 -- 밖에 `.git` 이 없어도 «확인»은 일어난다). 실제 사용자 홈 ·
+// TEMP 상위의 `.git` 유무에 결과가 달라지지 않는다. 추적기는 자식 안 fs 호출만 감싼다.
+// ---------------------------------------------------------------------------
+const GIT_PROBE_TRACER_SOURCE = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const log = process.env.HYK510_GIT_PROBE_LOG;
+if (log) {
+  const append = fs.appendFileSync;
+  for (const name of ["existsSync", "statSync", "lstatSync"]) {
+    const orig = fs[name];
+    fs[name] = function (p, ...rest) {
+      if (typeof p === "string" && /[\\\\/]\\.git$/.test(p)) append(log, p + "\\n");
+      return orig.call(this, p, ...rest);
+    };
+  }
+  syncBuiltinESMExports();
+}
+`;
+
+test("HYK-510 2R 2R: 합성 부모 `.git` 경계 -- 그림자 관측 CLI 자식의 `.git` 탐침이 합성 부모 안에서 멈춘다(밖 탐침 0) · 경계는 유효하지 않은 gitfile (1/1)", () => {
+  const boundary = join(SYNTHETIC_PARENT, ".git");
+  assert.equal(statSync(boundary).isFile(), true);
+  assert.match(
+    readFileSync(boundary, "utf8"),
+    /^HYK-510 synthetic repo boundary/,
+  );
+  withFixtureDir("tbound-", (dir) => {
+    const harnessDir = join(dir, ".harness");
+    mkdirSync(harnessDir, { recursive: true });
+    const log = join(dir, "git-probes.log");
+    const env = isolatedChildEnv({
+      HYK510_GIT_PROBE_LOG: log,
+      NODE_OPTIONS:
+        `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript;base64,${Buffer.from(GIT_PROBE_TRACER_SOURCE).toString("base64")}`.trim(),
+    });
+    const r = spawnSync(
+      process.execPath,
+      [
+        join(HERE, "retirement-auto-author-shadow-cli.mjs"),
+        "coder",
+        "HYK-510-T",
+        harnessDir,
+        "2026-09-01 06:10:00 KST",
+      ],
+      { encoding: "utf8", env },
+    );
+    assert.equal(r.error, undefined);
+    assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+    const probes = existsSync(log)
+      ? readFileSync(log, "utf8").split("\n").filter(Boolean)
+      : [];
+    // 추적기가 살아 있다는 증거(없으면 «밖 0» 이 공허하게 참이 된다): 합성 세계 안 탐침 + 경계 확인.
+    assert.ok(probes.length >= 1, `추적기 로그가 비었다 -- ${r.stderr}`);
+    assert.ok(
+      probes.includes(boundary),
+      `경계 탐침 없음: ${probes.join(" | ")}`,
+    );
+    const inside = SYNTHETIC_PARENT + sep;
+    assert.deepEqual(
+      probes.filter((p) => !p.startsWith(inside)),
+      [],
+      "합성 부모 밖 `.git` 탐침이 있다 -- `.git` 경계가 빠졌다",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 2R(판정 0312 §6-2) -- 자식 `node --test` TAP 판독을 Node 20 · 22+ 같은 꼴로.
+// 최상위 `ok N - 이름` 줄 중 `# SKIP`/`# TODO` 지시어가 붙은 줄(Node 20 이 이름 필터로 걸러진
+// 칸을 이렇게 낸다)은 «실행된 칸»에서 뺀다. Node >= 22 는 걸러진 칸을 아예 내지 않으므로 같은
+// 답이 된다. 아래 칸이 두 판 모양의 합성 TAP 으로 그 «같은 답»을 직접 가른다(Node 20 실행 0).
+// ---------------------------------------------------------------------------
+function parseTapTopLevel(stdout) {
+  const executedOk = [];
+  const notOk = [];
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const m = /^(not )?ok \d+ - (.*)$/.exec(line);
+    if (!m) continue;
+    if (m[1]) {
+      notOk.push(m[2]);
+    } else if (!/ # (?:SKIP|TODO)\b/i.test(m[2])) {
+      executedOk.push(m[2]);
+    }
+  }
+  return { executedOk, notOk };
+}
+
+test("HYK-510 2R 2R: TAP 판독기는 Node 20 모양(걸러진 칸 `# SKIP`)과 Node 22+ 모양(걸러진 칸 생략)에서 같은 답을 낸다 (1/1)", () => {
+  const node22 = [
+    "TAP version 13",
+    "ok 1 - (rr-ok) 정상 경로",
+    "ok 2 - (rr-d) 다른 정상 경로",
+    "1..2",
+    "# tests 2",
+    "# pass 2",
+    "# fail 0",
+    "# skipped 0",
+  ].join("\n");
+  const node20 = [
+    "TAP version 13",
+    "ok 1 - 다른 칸 # SKIP test name does not match pattern",
+    "ok 2 - (rr-ok) 정상 경로",
+    "ok 3 - 또 다른 칸 # SKIP test name does not match pattern",
+    "ok 4 - (rr-d) 다른 정상 경로",
+    "1..4",
+    "# tests 4",
+    "# pass 2",
+    "# fail 0",
+    "# skipped 2",
+  ].join("\n");
+  const a = parseTapTopLevel(node22);
+  const b = parseTapTopLevel(node20);
+  assert.deepEqual(a, b);
+  assert.deepEqual(a, {
+    executedOk: ["(rr-ok) 정상 경로", "(rr-d) 다른 정상 경로"],
+    notOk: [],
+  });
+  // 빨간 칸은 두 판 모두에서 notOk 로 드러난다.
+  assert.deepEqual(parseTapTopLevel("ok 1 - 가\nnot ok 2 - 나\n").notOk, [
+    "나",
+  ]);
 });
