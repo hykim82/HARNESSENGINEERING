@@ -611,12 +611,28 @@ function withFixtureEnv(fx, fn) {
   }
 }
 
-function gateOpenLine(fx, { resultText, taskText, successor = AAS_SUCCESSOR }) {
+function gateOpenLine(
+  fx,
+  {
+    resultText,
+    taskText,
+    successor = AAS_SUCCESSOR,
+    mirrorTaskToArchive = false,
+  },
+) {
   if (resultText !== undefined) {
     writeFileSync(join(fx.harnessDir, "coder.md"), resultText, "utf8");
   }
   if (taskText !== undefined) {
     writeFileSync(join(fx.harnessDir, "coder-task.md"), taskText, "utf8");
+  }
+  if (mirrorTaskToArchive && taskText !== undefined) {
+    // HYK-419 2R-2: 정본 출처 = 이 라벨의 라운드 아카이브 사본 -> 같은 dropped_at 을 사본에도 둔다.
+    writeFileSync(
+      join(fx.harnessDir, "rounds", "coder-task-r1.md"),
+      `task_id: ${AAS_LABEL}\n${taskText.replace(/^task_id:.*\n/m, "")}`,
+      "utf8",
+    );
   }
   return withFixtureEnv(fx, () =>
     buildShadowLine({
@@ -731,6 +747,7 @@ test("HYK-419-aas ⓓ DONE_PREDATES_DROPPED_AT: done < dropped_at 이면 true, �
       gateOpenLine(fx, {
         resultText: AAS_DONE_OK,
         taskText: "task_id: x\ndropped_at: 2026-09-03 21:00 KST\n",
+        mirrorTaskToArchive: true,
       }),
       `${AAS_HAND_PREFIX}${aasSuffix("DONE_PREDATES_DROPPED_AT", true, AAS_VIA_CONFIRMED)}`,
     );
@@ -738,6 +755,7 @@ test("HYK-419-aas ⓓ DONE_PREDATES_DROPPED_AT: done < dropped_at 이면 true, �
       gateOpenLine(fx, {
         resultText: AAS_DONE_OK,
         taskText: "task_id: x\ndropped_at: 2026-09-03 19:00 KST\n",
+        mirrorTaskToArchive: true,
       }),
       `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
     );
@@ -818,6 +836,7 @@ test("HYK-419-aas ⓑ 후보가 둘 이상 참이면 고르지 않는다(reason=
     assert.equal(
       gateOpenLine(fx, {
         taskText: "dropped_at: 2026-09-03 21:00 KST\n",
+        mirrorTaskToArchive: true,
       }),
       `${AAS_HAND_PREFIX}${aasSuffix("none", false, "ambiguous")}`,
     );
@@ -890,13 +909,18 @@ test("HYK-419-aas CLI 서브프로세스: 문이 열린 라운드도 exit 0 · �
   }
 });
 
-test("HYK-419-aas ⓑ 이 CLI 는 작성기를 import 하지도 부르지도 않는다(소스 글자 대조)", () => {
+test("HYK-419-aas ⓑ 작성기 참조는 표지 검사 뒤 한 곳뿐(소스 글자 대조 -- 공유 모듈 0 · CLI 따옴표 참조 1 · 호출 1)", () => {
   // 따옴표 문자열 안에 작성기 이름이 있으면(정적 import · 동적 import · spawn
   // 인자 어느 모양이든) 호출 경로가 생긴 것이다. 주석 속 이름은 호출이 아니다.
+  // HYK-419 2R-2: CLI 는 따옴표 참조(import 줄) 정확히 1 · 호출 정확히 1 이고,
+  // 그 한 호출이 «표지 검사 뒤에서만» 닿는다는 것은 아래 «ⓓ 표지 없음» 행동
+  // 칸(작성기 호출 0 · 퇴역 기록 파일 0)이 지킨다.
   const quotedWriterRef =
     /["'`][^"'`\n]*retirement-record-writer[^"'`\n]*["'`]/;
   const src = readFileSync(CLI_PATH, "utf8");
-  assert.equal(quotedWriterRef.test(src), false);
+  const refs = src.match(new RegExp(quotedWriterRef.source, "g")) ?? [];
+  assert.equal(refs.length, 1);
+  assert.equal((src.match(/writeRecordFn\(/g) ?? []).length, 1);
   const sharedSrc = readFileSync(
     join(CHECK_DIR, "retirement-block-reason-shared.mjs"),
     "utf8",
@@ -1014,6 +1038,23 @@ test("HYK-419-as2 ⓒ 정상 입력은 그대로 true: 라벨이 맞는 결과 �
         resultText: `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
       }),
       `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓒ live 에만 dropped_at 이 있으면(아카이브 사본에는 없음) 정본 출처에서 읽히지 않아 confirmed=false(1R 판은 true)", () => {
+  const fx = makeGateOpenFixture("as2-liveonly");
+  try {
+    // 합성 폴더의 아카이브 사본 = `task_id: <라벨>` 한 줄뿐(dropped_at 없음).
+    // live task 파일에만 21:00(> DONE 20:00) 이 있다 -- 1R 판은 live 를 읽어 true.
+    assert.equal(
+      gateOpenLine(fx, {
+        resultText: AAS_DONE_OK,
+        taskText: "task_id: x\ndropped_at: 2026-09-03 21:00 KST\n",
+      }),
+      `${AAS_HAND_PREFIX}${aasSuffix("none", false, "none")}`,
     );
   } finally {
     cleanupGateOpenFixture(fx);
@@ -1167,6 +1208,37 @@ test("HYK-419-as2 ⓓ 표지 없음: 문이 열리고 재확인이 참이어도 
     assert.deepEqual(writes, [], "작성기를 부르지 않았다");
     assert.deepEqual(as2Files(fx.harnessDir), before, "파일 상태 무변");
     assert.equal(existsSync(join(fx.harnessDir, "retirements")), false);
+  } finally {
+    cleanupGateOpenFixture(fx);
+  }
+});
+
+test("HYK-419-as2 ⓓ 표지 확인이 던지면(권한 · 경로 형식) «없음» 으로 접는다: 작성 0 · 줄은 표지 없음과 바이트가 같고 harnessDir 파일 목록도 그대로다", () => {
+  const fx = makeGateOpenFixture("as2-flagthrows");
+  try {
+    writeFileSync(
+      join(fx.harnessDir, "coder.md"),
+      `task_id: ${AAS_LABEL}\n\n>>> DONE: CODER @ not-a-time\n`,
+      "utf8",
+    );
+    const before = as2Files(fx.harnessDir);
+    const writes = [];
+    const line = as2Line(fx, {
+      writeFlagPath: join(fx.sideDir, "never-read.flag"),
+      flagExistsFn: () => {
+        throw new Error("EACCES");
+      },
+      writeRecordFn: (payload) => {
+        writes.push(payload);
+        return { ok: true, path: "x" };
+      },
+    });
+    assert.equal(
+      line,
+      `${AAS_HAND_PREFIX}${aasSuffix("DONE_TIMESTAMP_NOT_PARSEABLE", true, AAS_VIA_CONFIRMED)}`,
+    );
+    assert.deepEqual(writes, [], "작성기를 부르지 않았다");
+    assert.deepEqual(as2Files(fx.harnessDir), before, "파일 상태 무변");
   } finally {
     cleanupGateOpenFixture(fx);
   }
