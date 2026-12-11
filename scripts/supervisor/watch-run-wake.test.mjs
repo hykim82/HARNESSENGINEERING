@@ -521,6 +521,77 @@ test("HYK-320 주기 실행 영수증: 후보 0개로 보류 -> status=LIVE_HAND
   assert.equal(execCalls.length, 1);
 });
 
+// ---------------------------------------------------------------------------
+// HYK-320-wake-target-registered-1 -- 주기 실행(watch-run.mjs) 경로. 이 진입점은
+// 등록부 경로 인자를 받지 않는다(watch-run.mjs 는 이 조각 범위 밖) -- 그래서 여기서
+// 잠그는 것은 두 가지뿐이다: ⑴ 가짜 exec 시험 seam 에서는 새 규칙 그림자가 «꺼져»
+// 있다(= 이 시험이 우연히 관제실 실제 등록부를 읽지 않는다 · 영수증 키 목록은
+// 예전 그대로) ⑵ 후보 목록 상한 8 + «외 n» 은 주기 실행 영수증에도 적용된다.
+// 그림자 «켜짐» 의 값(네 경우 · 등록부 없음/깨짐)은 wake-wire.test.mjs 가 잠근다.
+// ---------------------------------------------------------------------------
+function hyk320CapTerminals(count) {
+  return JSON.stringify(
+    Array.from({ length: count }, (_, i) => {
+      const nn = String(i + 1).padStart(2, "0");
+      return {
+        handle: `term_hyk320_cap_${nn}`,
+        worktreePath: MAIN_REPO_PATH,
+        ptyId: `pty-cap-${nn}`,
+        paneKey: `e00000${nn}-0000-4000-8000-000000000001:f00000${nn}-0000-4000-8000-000000000002`,
+      };
+    }),
+  );
+}
+
+test("HYK-320 주기 실행 그림자 꺼짐: 가짜 exec 으로 후보 1개 보냄 -> 영수증 키 목록은 예전 그대로(그림자 칸 0) · 전송 3호출 (1/1)", () => {
+  const { r, receipts, execCalls } = runHyk320WatchRunWake(
+    "hyk320-always-shadowoff-",
+    hyk320Terminals(1),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(receipts.length, 1);
+  assert.deepEqual(Object.keys(receipts[0]), [
+    "atMs",
+    "verdict",
+    "reasonCode",
+    "sent",
+    "live",
+    "skippedLogLines",
+    "execMode",
+    "injectedSeams",
+    "deliveryStage",
+    "status",
+    "candidateCount",
+    "candidatePaneKeyPrefixes",
+  ]);
+  assert.equal(receipts[0].sent, true);
+  assert.equal(execCalls.length, 3);
+});
+
+test("HYK-320 주기 실행 후보 상한: 후보 9개 -> 앞 8자 목록 8개 + candidateMoreCount=1 · candidateCount=9 · 전송 호출은 조회 1건뿐 (1/1)", () => {
+  const { receipts, execCalls } = runHyk320WatchRunWake(
+    "hyk320-always-cap9-",
+    hyk320CapTerminals(9),
+  );
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].sent, false);
+  assert.equal(receipts[0].status, "LIVE_HANDLE_AMBIGUOUS");
+  assert.equal(receipts[0].candidateCount, 9);
+  assert.deepEqual(receipts[0].candidatePaneKeyPrefixes, [
+    "e0000001",
+    "e0000002",
+    "e0000003",
+    "e0000004",
+    "e0000005",
+    "e0000006",
+    "e0000007",
+    "e0000008",
+  ]);
+  assert.equal(receipts[0].candidateMoreCount, 1);
+  assert.equal(execCalls.length, 1);
+  assert.deepEqual(execCalls[0].argv, ["terminal", "list", "--json"]);
+});
+
 test("admission-sweep-ledger + admission-sweep-lock을 둘 다 주면: sweep이 실제로 돌아 last-run.json에 ran:true가 찍힌다(세 갈래 중 정상 실행) (1/1)", () => {
   const watchDir = tmpDir("hyk481-sweep-full-config-");
   try {
