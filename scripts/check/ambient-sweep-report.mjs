@@ -81,5 +81,22 @@ if (invokedDirectly) {
   }).trim();
   const { rc, line } = reportAmbientSweep({ markerPath, head });
   console.log(line);
+  // HYK-368-ci-skip-observe-1 (shadow): AFTER the line above (its bytes and
+  // the exit code are unchanged), print the skipped-cell notices read from
+  // the runner logs. Dynamic import inside try/catch on purpose: even a
+  // missing/broken observer module must never change this step's result --
+  // it is reported as one notice instead. argv[3] = optional log dir
+  // (default `.harness`, relative to the checkout root this step runs in).
+  try {
+    const { observeSkips } = await import("./ci-skip-observe.mjs");
+    const { lines } = observeSkips(
+      process.argv[3] ? { dir: process.argv[3] } : {},
+    );
+    for (const observed of lines) console.log(observed);
+  } catch (err) {
+    console.log(
+      `::notice title=ci-skip-observe::OBSERVATION UNAVAILABLE -- observer failed to load or run (${err?.name ?? "Error"})`,
+    );
+  }
   process.exit(rc);
 }

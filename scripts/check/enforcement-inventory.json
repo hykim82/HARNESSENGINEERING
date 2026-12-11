@@ -745,6 +745,21 @@
       "invocation_note": "Called by `.github/workflows/enforce.yml` step 'annotate failed test suites (HYK-459 ...)' (`if: failure()`, directly after the unchanged `check test suites` step); also runnable by hand against any directory holding full-runner-<N>.log files. Not hook-installed."
     },
     {
+      "id": "ci-skip-observe",
+      "substrate": "manual",
+      "script": "scripts/check/ci-skip-observe.mjs",
+      "test": "scripts/check/ci-skip-observe.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is an OBSERVER (shadow), not a gate. It never blocks a commit, PR, or CI run and never changes the job result: `node scripts/check/ci-skip-observe.mjs [<runner-log-dir> [<registry.json>]]` ALWAYS exits 0. It reads the per-run spec logs the test runner already writes (`.harness/full-runner-<N>.log` + `-serial.log`, highest N), extracts the names of every skipped test cell, compares them with the hand-written CI-legitimate-skip registry `scripts/check/ci-legit-skips.json`, and prints `::notice` annotation lines only: a summary line, at most 5 NOT-registered skip names (+ one count line for the rest), the registry entries that matched nothing, and one cross-check line against the runner's own `skipped N` summary.",
+      "expected_good": "n/a -- a missing/unreadable log directory, no full-runner-<N>.log, an unreadable log, or an unreadable/invalid registry prints ONE `OBSERVATION UNAVAILABLE -- <reason>` notice (never a silent zero); a log without a summary line, or with an extracted count different from the runner's `skipped N`, prints a cross-check notice. Names are scrubbed (same scrubber as ci-fail-annotate) and workflow-command-escaped.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-368-ci-skip-observe-1 self-registration (OBSERVER convention, same as ci-fail-annotate and skip-review-usage). Slice 1 of the HYK-368 PM design (owner ruling 0620 section 4): make the CI run's skipped cells visible so a skip the job itself should have prevented (pwsh / gitleaks / POSIX sh absent -- those are deliberately NOT in the registry) shows up as NOT registered. Shadow only: turning NOT registered into a red job is slice 2 and needs the owner's answer on the shadow values first (ruling 0620 section 4-2). Honesty: the spec skip-line shape was captured on Node v26 and CI pins Node 20 (not run here); the registry was derived from reading sources, not from a measured CI skip set; the workflow step could not be run locally (first real CI run = first measurement); a test that silently returns instead of skipping is invisible; the runner is unchanged, so skip names carry no test file path. Gap number 115. See docs/enforcement-known-gaps.md gap#115.",
+      "invocation_note": "Called from `scripts/check/ambient-sweep-report.mjs`'s CLI block (the existing enforce.yml step 'ambient-sweep report (HYK-477)', workflow text unchanged) AFTER its original report line; the report line's bytes and the step's exit code are unchanged. Also runnable by hand against any directory holding full-runner-<N>.log files. Not hook-installed."
+    },
+    {
       "id": "hook-sync-check",
       "substrate": "manual",
       "script": "scripts/check/hook-sync-check.mjs",
