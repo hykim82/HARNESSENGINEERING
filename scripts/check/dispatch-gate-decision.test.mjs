@@ -1335,3 +1335,178 @@ test("HYK-347 계약 ⓒ (회귀 확인): 실제로 일치하는 영수증이 �
     assert.equal(result.dispatchId, "ctx_real");
   });
 });
+
+// ---------------------------------------------------------------------------
+// HYK-401: 거부하면 그 사유가 «같은 출력»에 실린다 -- 사유 없는 거부는 그 자체로
+// 표시된다. (2026-08-30 HYK-400 3R: 호출자 출력에 REJECT 표지만 남았다.)
+// 기대값은 전부 손으로 적은 값이다(프로덕션 함수로 만들지 않는다).
+// ---------------------------------------------------------------------------
+test("HYK-401 ⓒ-1 (08-30 꼴): reject-streak 봉투의 원인 낱말이 사전 밖 -> CLI stderr 에 사유 원문이 REJECT 표지 «앞»에 실린다(exit 1 · stdout 에는 사유 없음)", () => {
+  withFixtureDir((dir) => {
+    const envelope = [
+      "<!-- reject-streak-envelope",
+      "원인 분류: 사전 밖 낱말",
+      "ORCH 조치:",
+      "- 모델 변경: sonnet -> opus 승격",
+      "-->",
+    ].join("\n");
+    const taskPath = join(dir, "coder-task.md");
+    writeFileSync(
+      taskPath,
+      `task_id: HYK-9401-coder-3\n${envelope}\n${ONE_B_BLOCK}`,
+      "utf8",
+    );
+    const ledgerPath = join(dir, "reject-streak.json");
+    writeLedger(ledgerPath, {
+      schema_version: 1,
+      issues: {
+        "HYK-9401": {
+          streak: 2,
+          history: [
+            { task_id: "HYK-9401-coder-1", verdict: "rejected", at: "a" },
+            { task_id: "HYK-9401-coder-2", verdict: "rejected", at: "b" },
+          ],
+        },
+      },
+    });
+    const r = runCli([taskPath, "--ledger", ledgerPath]);
+    assert.equal(r.status, 1);
+    // 판정 자신의 줄(BLOCK(exit 2) ... -- <게이트가 낸 사유 원문>) 안에 사유가 있다.
+    const reasonMatch =
+      /reject-streak gate: BLOCK\(exit 2\) -> 배달 거부 -- [\s\S]*'원인 분류: 사전 밖 낱말' is not one of 스펙 오류\(ORCH\) \| 모델 한계 \| 환경 차이 \| 설계 결함/.exec(
+        r.stderr,
+      );
+    assert.ok(reasonMatch, `사유 원문이 stderr 에 없다:\n${r.stderr}`);
+    const rejectMarker = "dispatch-gate-decision: REJECT -- ";
+    const rejectIdx = r.stderr.lastIndexOf(rejectMarker);
+    assert.ok(rejectIdx >= 0, "REJECT 표지가 stderr 에 없다");
+    assert.ok(
+      reasonMatch.index < rejectIdx,
+      "사유가 REJECT 표지보다 «앞»에 있어야 한다",
+    );
+    const nonEmpty = r.stderr.split("\n").filter((l) => l.trim() !== "");
+    assert.ok(
+      nonEmpty[nonEmpty.length - 1].startsWith(rejectMarker),
+      "REJECT 표지는 언제나 마지막 줄이다",
+    );
+    assert.doesNotMatch(r.stdout, /is not one of/);
+    assert.doesNotMatch(r.stderr, /REJECT_WITHOUT_REASON/);
+  });
+});
+
+test("HYK-401 ⓒ-2: 사유 없는 거부를 흉내 낸 판정 -> REJECT_WITHOUT_REASON 줄이 사유 자리에 들어가고 REJECT 표지는 마지막 줄 그대로", async () => {
+  const { combineGateDecisions } =
+    await import("./dispatch-gate-decision-core.mjs");
+  const { buildGateOutputLines, rejectWithoutReasonLines } =
+    await import("./dispatch-gate-decision.mjs");
+  const REJECT_LAST =
+    "dispatch-gate-decision: REJECT -- 위 사유로 배달 거부, 원인 확인 후 재시도하라";
+  const decisions = [
+    { state: "ALLOW", allow: true, reason: "gate ok" },
+    { state: "REJECT_FAKE_EMPTY", allow: false, reason: "" },
+  ];
+  const combined = combineGateDecisions(decisions);
+  assert.equal(combined.allow, false);
+  assert.deepEqual(buildGateOutputLines(decisions, combined, null), [
+    "gate ok",
+    "",
+    "dispatch-gate-decision: REJECT_WITHOUT_REASON -- REJECT_FAKE_EMPTY",
+    REJECT_LAST,
+  ]);
+  // 빈 문자열 · 공백 · 문자열 아님 · 부재 · state 부재 -- 전부 «사유 없음».
+  assert.deepEqual(
+    rejectWithoutReasonLines(
+      [
+        { state: "S_BLANK", allow: false, reason: "  \t" },
+        { state: "S_UNDEF", allow: false },
+        { state: "S_NUM", allow: false, reason: 0 },
+        { state: "S_OBJ", allow: false, reason: {} },
+        { allow: false, reason: "" },
+        null,
+      ],
+      false,
+    ),
+    [
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- S_BLANK",
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- S_UNDEF",
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- S_NUM",
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- S_OBJ",
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- (state 미상)",
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- (state 미상)",
+    ],
+  );
+  // 판정 0건인 거부(combineGateDecisions([]) 는 allow=false) 도 사유 없는 거부다.
+  const none = combineGateDecisions([]);
+  assert.equal(none.allow, false);
+  assert.deepEqual(buildGateOutputLines([], none, null), [
+    "dispatch-gate-decision: REJECT_WITHOUT_REASON -- (판정 0건 -- 어느 게이트도 사유를 내지 않았다)",
+    REJECT_LAST,
+  ]);
+});
+
+test("HYK-401 ⓒ-3: 사유가 있는 거부 · ALLOW 는 줄이 바이트 그대로(불변식 줄이 끼지 않는다)", async () => {
+  const { combineGateDecisions } =
+    await import("./dispatch-gate-decision-core.mjs");
+  const { buildGateOutputLines } = await import("./dispatch-gate-decision.mjs");
+  const rejectDecisions = [
+    { state: "ALLOW", allow: true, reason: "gate ok" },
+    {
+      state: "REJECT_BLOCKED",
+      allow: false,
+      reason: "gate: BLOCK -- 사유 원문",
+    },
+  ];
+  assert.deepEqual(
+    buildGateOutputLines(
+      rejectDecisions,
+      combineGateDecisions(rejectDecisions),
+      "seat-origin-warn: WARN -- 합성",
+    ),
+    [
+      "gate ok",
+      "gate: BLOCK -- 사유 원문",
+      "seat-origin-warn: WARN -- 합성",
+      "dispatch-gate-decision: REJECT -- 위 사유로 배달 거부, 원인 확인 후 재시도하라",
+    ],
+  );
+  const allowDecisions = [
+    { state: "ALLOW", allow: true, reason: "gate ok" },
+    { state: "ALLOW", allow: true, reason: "chain ok" },
+  ];
+  assert.deepEqual(
+    buildGateOutputLines(
+      allowDecisions,
+      combineGateDecisions(allowDecisions),
+      null,
+    ),
+    [
+      "gate ok",
+      "chain ok",
+      "dispatch-gate-decision: ALLOW -- 두 게이트 모두 통과, 배달 진행",
+    ],
+  );
+});
+
+test("HYK-401 ⓒ-4: 거부 종료 코드 1 · ALLOW 종료 코드 0 무변(사유 있는 실제 CLI 호출)", () => {
+  withFixtureDir((dir) => {
+    const ledgerPath = join(dir, "reject-streak.json");
+    writeLedger(ledgerPath, { schema_version: 1, issues: {} });
+    const okTask = join(dir, "coder-task.md");
+    writeFileSync(
+      okTask,
+      `task_id: HYK-9402-fresh-1\nbody\n${ONE_B_BLOCK}`,
+      "utf8",
+    );
+    const ok = runCli([okTask, "--ledger", ledgerPath]);
+    assert.equal(ok.status, 0);
+    assert.match(
+      ok.stdout,
+      /dispatch-gate-decision: ALLOW -- 두 게이트 모두 통과, 배달 진행/,
+    );
+    assert.doesNotMatch(ok.stdout + ok.stderr, /REJECT_WITHOUT_REASON/);
+    const missing = runCli([join(dir, "no-such-task.md")]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /task file not found/);
+    assert.doesNotMatch(missing.stderr, /REJECT_WITHOUT_REASON/);
+  });
+});

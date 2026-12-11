@@ -3902,6 +3902,49 @@ function bestEffortInjectResultPaths(taskPath, args) {
   }
 }
 
+// HYK-401: 「거부했는데 사유 줄이 출력에 없다」를 그 자체로 드러내는 불변식.
+// 2026-08-30 HYK-400 3R 배달 거부에서 호출자 출력에는 REJECT 표지만 남고
+// 사유를 알려면 소스를 읽어야 했다. 이 함수는 거부(allow !== true)인 판정마다
+// reason 이 «비어 있지 않은 문자열»인지 본다 -- 아니면(빈 문자열 · 공백 ·
+// 문자열 아님 · undefined) 그 판정의 state 를 이름으로 단 한 줄을 돌려준다.
+// 판정 목록 자체가 비어 있는 거부(combineGateDecisions 는 list.length === 0
+// 이면 allow=false)도 «사유 없는 거부»다. ALLOW 에는 아무것도 보태지 않는다
+// (ALLOW 출력 바이트 무변). 거부 규칙·종료 코드는 건드리지 않는다.
+export function rejectWithoutReasonLines(decisions, allow) {
+  if (allow === true) return [];
+  const list = Array.isArray(decisions) ? decisions : [];
+  if (list.length === 0) {
+    return [
+      "dispatch-gate-decision: REJECT_WITHOUT_REASON -- (판정 0건 -- 어느 게이트도 사유를 내지 않았다)",
+    ];
+  }
+  return list
+    .filter(
+      (d) =>
+        d?.allow !== true &&
+        !(typeof d?.reason === "string" && d.reason.trim() !== ""),
+    )
+    .map(
+      (d) =>
+        `dispatch-gate-decision: REJECT_WITHOUT_REASON -- ${d?.state ?? "(state 미상)"}`,
+    );
+}
+
+// 출력 줄 조립(runDispatchGateDecision 의 마지막 단계를 그대로 옮겼다 --
+// 순서: 판정 사유들 · (HYK-401) 사유 없는 거부 표시 · 좌석 경고 · ALLOW/REJECT
+// 표지). 표지가 «언제나 마지막 줄»이라는 기존 계약은 그대로다.
+export function buildGateOutputLines(decisions, combined, seatOriginWarnLine) {
+  const lines = [...combined.reasons];
+  lines.push(...rejectWithoutReasonLines(decisions, combined.allow));
+  if (seatOriginWarnLine) lines.push(seatOriginWarnLine);
+  lines.push(
+    combined.allow
+      ? "dispatch-gate-decision: ALLOW -- 두 게이트 모두 통과, 배달 진행"
+      : "dispatch-gate-decision: REJECT -- 위 사유로 배달 거부, 원인 확인 후 재시도하라",
+  );
+  return lines;
+}
+
 export function runDispatchGateDecision(argv) {
   const args = parseArgs(argv);
   const taskPath = args._[0];
@@ -4034,14 +4077,10 @@ export function runDispatchGateDecision(argv) {
     bestEffortStampDroppedAt(taskPath, args);
   }
 
-  const lines = [...combined.reasons];
-  if (seatOriginWarnLine) lines.push(seatOriginWarnLine);
-  lines.push(
-    combined.allow
-      ? "dispatch-gate-decision: ALLOW -- 두 게이트 모두 통과, 배달 진행"
-      : "dispatch-gate-decision: REJECT -- 위 사유로 배달 거부, 원인 확인 후 재시도하라",
-  );
-  return { allow: combined.allow, lines };
+  return {
+    allow: combined.allow,
+    lines: buildGateOutputLines(decisions, combined, seatOriginWarnLine),
+  };
 }
 
 const invokedDirectly =
