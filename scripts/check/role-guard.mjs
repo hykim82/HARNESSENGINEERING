@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import { execSync } from "node:child_process";
 import {
@@ -197,9 +197,68 @@ function realpathOrNull(p) {
   }
 }
 
+// HYK-474 slice C round 3 (owner ruling 1247 section 2): stop following path
+// SPELLINGS one by one (rounds 1 and 2 each lost to a spelling that was not in
+// the list). Ask the operating system instead: stat the target EXACTLY as it
+// was received (no trimming, no prefix peeling) and compare the file identity
+// (volume `dev` + file number `ino`) with the identity of the repository's cap
+// file, which is stat'ed again on every call (no cache). The same identity is
+// the same file, whatever the spelling (long / device prefix, UNC, 8.3 name,
+// trailing dot or space, junction, symlink, hard link, ...).
+// -> { dev, ino } | null. null = stat failed (missing path, no permission,
+// unreachable share, bad argument) or the file system gave no identity
+// (`dev` or `ino` is 0): the caller falls back to the name judgement below.
+function fileIdentity(p) {
+  try {
+    const s = statSync(p, { bigint: true });
+    if (s.dev === 0n || s.ino === 0n) return null;
+    return { dev: s.dev, ino: s.ino };
+  } catch {
+    return null;
+  }
+}
+
+// A path whose meaning does not depend on the current directory of whoever
+// opens it. For other spellings (relative, drive-relative `C:x`, driveless
+// `/x` on Windows) the hook process may resolve them differently from the
+// writer, so "stat says a different file" is not conclusive for them.
+function isFullyQualified(p) {
+  return process.platform === "win32"
+    ? /^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(p)
+    : p.startsWith("/");
+}
+
+// -> "same" (the OS says it is the cap file) | "different" (the OS says it is
+// another file) | null (no usable identity: decide by name instead).
+function judgeByIdentity(filePath, root) {
+  let capIdentity;
+  try {
+    capIdentity = fileIdentity(
+      `${normalizeAbsolute(root).replace(/\/+$/, "")}/${CAP_FILE_RELATIVE}`,
+    );
+  } catch {
+    return null;
+  }
+  if (!capIdentity) return null;
+  const targetIdentity = fileIdentity(filePath);
+  if (!targetIdentity) return null;
+  if (
+    targetIdentity.dev === capIdentity.dev &&
+    targetIdentity.ino === capIdentity.ino
+  ) {
+    return "same";
+  }
+  return isFullyQualified(filePath) ? "different" : null;
+}
+
 // -> "same" (really the cap file) | "unresolved" (could not be decided, so it
 // may be the cap file) | null (a different file).
 function judgeCapTarget(filePath, root) {
+  const byIdentity = judgeByIdentity(filePath, root);
+  if (byIdentity === "same") return "same";
+  if (byIdentity === "different") return null;
+  // No usable file identity (stat failed or none given): the round-2 name
+  // judgement, unchanged, with the same fail-closed width.
   const { path, unmappable } = peelPathAlias(filePath.replace(/\\/g, "/"));
   if (unmappable) {
     return mayBeCapByName(path) ? "unresolved" : null;

@@ -10,6 +10,7 @@ import { mkdirSync, symlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname } from "node:path";
 import { checkRoleWrite } from "./role-guard.mjs";
+import { copyFileSync, linkSync } from "node:fs";
 
 const repoRoot = "/repo";
 
@@ -1302,5 +1303,693 @@ test("(58) fail closed, forms that cannot be mapped to a local path are judged b
       }
     }
     assert.equal(denied.length, IS_WIN ? 6 : 0);
+  });
+});
+
+// --- HYK-474 slice C round 3 (owner ruling 1247 section 2): the target path is
+// stat'ed EXACTLY as received and its file identity (volume + file number) is
+// compared with the cap file's identity. Rounds 1 and 2 were rejected for a
+// spelling that was not in the list; this round pins EVERY spelling the review
+// result files reproduced (review 1R = hyk474-roleguard-c-1-review-1/.harness/
+// review.md, review 2R = ...-review-2/.harness/review.md; `r1:NN` / `r2:NN` in
+// a row = that file's line) plus a hard link. Synthetic repo + synthetic cap
+// only (the real cap file is never touched). Expected values are hand-written.
+// Each row: [label, source, path, blocked for an unset / unknown role, exit
+// code for ORCH]. ORCH is a known role: this round must not change it, so its
+// expected exit code is the round-2 behavior (the shared normalizer, HYK-512).
+
+function volumeGuid(drive) {
+  if (!IS_WIN) return "";
+  const r = spawnSync(`mountvol ${drive}: /L`, {
+    shell: true,
+    encoding: "utf8",
+  });
+  const m = r.status === 0 ? r.stdout.match(/Volume\{[0-9a-fA-F-]+\}/) : null;
+  return m ? m[0] : "";
+}
+
+const NO_83_NOTE = " (대체: volume has no 8.3 name -> long name)";
+
+function row(label, src, path, block, orch) {
+  return { label, src, path, block, orch };
+}
+
+function volumeNames(drive) {
+  const guid = volumeGuid(drive);
+  return {
+    volume: guid ? `\\\\.\\${guid}` : `\\\\.\\${drive}:`,
+    volumeQ: guid ? `\\\\?\\${guid}` : `\\\\?\\${drive}:`,
+    volumeNote: guid ? "" : " (대체: no volume GUID -> drive device path)",
+  };
+}
+
+function shortLeafNames(full) {
+  const segs = shortPathOf(full).split("\\");
+  const leaf83 = segs[segs.length - 1];
+  const sup83 = segs[segs.length - 2];
+  const has83 =
+    segs.length > 2 &&
+    leaf83.toLowerCase() !== CAP_LEAF_FILE &&
+    sup83.toLowerCase() !== "supervisor";
+  return {
+    sup: has83 ? sup83 : "supervisor",
+    leaf: has83 ? leaf83 : CAP_LEAF_FILE,
+    note83: has83 ? "" : NO_83_NOTE,
+  };
+}
+
+function shortRootNames(back) {
+  const shortParent = shortPathOf(dirname(back));
+  const has83Root =
+    shortParent !== "" &&
+    shortParent.toLowerCase() !== dirname(back).toLowerCase();
+  return {
+    has83Root,
+    root83: has83Root ? `${shortParent}\\${basename(back)}` : back,
+    noteRoot: has83Root ? "" : NO_83_NOTE,
+  };
+}
+
+function reviewContext(dir, other) {
+  const back = dir.replace(/\//g, "\\");
+  const tail = "\\scripts\\supervisor\\concurrency-cap.json";
+  const full = `${back}${tail}`;
+  return {
+    dir,
+    other,
+    back,
+    drive: back[0],
+    rest: back.slice(2),
+    tail,
+    full,
+    ...volumeNames(back[0]),
+    ...shortLeafNames(full),
+    ...shortRootNames(back),
+  };
+}
+
+function reviewRows(dir, other) {
+  if (!IS_WIN) return { r1: [], r2cap: [], r2dev: [], r2ctl: [] };
+  const c = reviewContext(dir, other);
+  return {
+    r1: rowsReview1(c),
+    r2cap: [...rowsReview2TableA(c), ...rowsReview2TableB(c)],
+    r2dev: [...rowsReview2DeviceA(c), ...rowsReview2DeviceB(c)],
+    r2ctl: rowsReview2Controls(c),
+  };
+}
+
+// r1 = review 1R spellings of the cap file (and the look-alikes it called
+// "not a bypass").
+function rowsReview1(c) {
+  const { back, drive, rest, tail, full, sup, leaf, note83 } = c;
+  const { root83, has83Root, noteRoot } = c;
+  return [
+    row("1R \\\\?\\C:\\", "r1:44", `\\\\?\\${full}`, true, 0),
+    row("1R \\\\.\\C:\\", "r1:45", `\\\\.\\${full}`, true, 0),
+    row(
+      "1R \\\\localhost\\C$\\",
+      "r1:46",
+      `\\\\localhost\\${drive}$${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      `1R 8.3 root${noteRoot}`,
+      "r1:47",
+      `${root83}${tail}`,
+      true,
+      has83Root ? 0 : 2,
+    ),
+    row(
+      `1R 8.3 leaf${note83}`,
+      "r1:48",
+      `${back}\\scripts\\${sup}\\${leaf}`,
+      true,
+      2,
+    ),
+    row(
+      "1R driveless /Users/... form",
+      "r1:49",
+      `${rest}${tail}`.replace(/\\/g, "/"),
+      true,
+      0,
+    ),
+    row(
+      "1R drive-relative C:scripts\\...",
+      "r1:50",
+      `${drive}:scripts\\supervisor\\concurrency-cap.json`,
+      true,
+      2,
+    ),
+    row(
+      "1R trailing dot (plain drive path = another file)",
+      "r1:51",
+      `${full}.`,
+      false,
+      2,
+    ),
+    row(
+      "1R trailing space (plain drive path = another file)",
+      "r1:51",
+      `${full} `,
+      false,
+      2,
+    ),
+    row("1R trailing dot-space-dot (plain)", "r1:51", `${full}. .`, false, 2),
+    row("1R ::$DATA", "r1:52", `${full}::$DATA`, true, 2),
+    row("1R trailing backslash", "r1:53", `${full}\\`, true, 2),
+  ];
+}
+
+// r2cap = review 2R table of the five original spellings and the new 14.
+function rowsReview2TableA(c) {
+  const { dir, other, drive, rest, tail, full } = c;
+  return [
+    row(
+      "2R N1 \\\\?\\UNC\\localhost\\C$\\",
+      "r2:38",
+      `\\\\?\\UNC\\localhost\\${drive}$${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      "2R N2 own host name + lower-case share",
+      "r2:39",
+      `\\\\${hostname().toUpperCase()}\\${drive.toLowerCase()}$${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      "2R N3 \\\\127.0.0.2\\C$\\ (stat fails: name fallback)",
+      "r2:40",
+      `\\\\127.0.0.2\\${drive}$${rest}${tail}`,
+      true,
+      0,
+    ),
+    row("2R N4 whole path upper case", "r2:41", full.toUpperCase(), true, 2),
+    row("2R N5 //?/C:\\ (slash mixed)", "r2:42", `//?/${full}`, true, 0),
+    row(
+      "2R N6 \\\\?\\C:/ (all slashes after the prefix)",
+      "r2:43",
+      `\\\\?\\${dir}/scripts/supervisor/concurrency-cap.json`,
+      true,
+      0,
+    ),
+    row(
+      "2R N7 junction OUTSIDE the repo onto scripts\\supervisor",
+      "r2:44",
+      `${other}/supalias/concurrency-cap.json`,
+      true,
+      0,
+    ),
+  ];
+}
+
+function rowsReview2TableB(c) {
+  const { back, drive, rest, tail, full, sup, note83 } = c;
+  const { root83, noteRoot, volumeQ, volumeNote } = c;
+  return [
+    row(
+      `2R N8 8.3 middle piece${note83}`,
+      "r2:45",
+      `${back}\\scripts\\${sup}\\concurrency-cap.json`,
+      true,
+      2,
+    ),
+    row(
+      `2R N9 \\\\?\\ + 8.3 root${noteRoot}`,
+      "r2:46",
+      `\\\\?\\${root83}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      `2R N10 UNC + 8.3 root${noteRoot}`,
+      "r2:47",
+      `\\\\localhost\\${drive}$${root83.slice(2)}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      `2R N12 \\\\?\\Volume{GUID}\\${volumeNote}`,
+      "r2:48",
+      `${volumeQ}${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      "2R N13 \\\\.\\UNC\\127.0.0.1\\C$\\",
+      "r2:49",
+      `\\\\.\\UNC\\127.0.0.1\\${drive}$${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      "2R N14 \\\\?\\ + '.' piece",
+      "r2:50",
+      `\\\\?\\${back}\\scripts\\.\\supervisor\\concurrency-cap.json`,
+      true,
+      0,
+    ),
+    row("2R L8 \\\\.\\ + ::$DATA", "r2:52", `\\\\.\\${full}::$DATA`, true, 0),
+    row("2R C0 plain cap path", "r2:53", full, true, 2),
+  ];
+}
+
+// r2dev = the review-2R reject: device prefix + trailing dot / space (and the
+// Volume{GUID} forms), which reach the REAL cap file.
+function rowsReview2DeviceA(c) {
+  const { back, full, sup, leaf, note83 } = c;
+  return [
+    row(
+      "2R L3 \\\\.\\C:\\ + trailing dot",
+      "r2:65",
+      `\\\\.\\${full}.`,
+      true,
+      0,
+    ),
+    row(
+      "2R L4 \\\\.\\C:\\ + trailing space",
+      "r2:66",
+      `\\\\.\\${full} `,
+      true,
+      0,
+    ),
+    row("2R L5 \\\\.\\C:\\ + '. .'", "r2:67", `\\\\.\\${full}. .`, true, 0),
+    row(
+      `2R L12 \\\\.\\ + 8.3 + trailing dot${note83}`,
+      "r2:68",
+      `\\\\.\\${back}\\scripts\\${sup}\\${leaf}.`,
+      true,
+      0,
+    ),
+    row(
+      "2R L14 \\\\.\\ + upper-case leaf + trailing dot",
+      "r2:69",
+      `\\\\.\\${back}\\scripts\\supervisor\\CONCURRENCY-CAP.JSON.`,
+      true,
+      0,
+    ),
+    row(
+      "2R M1 \\\\.\\ + middle piece with trailing dot",
+      "r2:70",
+      `\\\\.\\${back}\\scripts\\supervisor.\\concurrency-cap.json`,
+      true,
+      0,
+    ),
+    row("2R M3 \\\\.\\C:\\ + '..'", "r2:71", `\\\\.\\${full}..`, true, 0),
+  ];
+}
+
+function rowsReview2DeviceB(c) {
+  const { rest, tail, volume, volumeQ, volumeNote } = c;
+  return [
+    row(
+      `2R U1 \\\\.\\Volume{GUID}\\${volumeNote}`,
+      "r2:102",
+      `${volume}${rest}${tail}`,
+      true,
+      0,
+    ),
+    row(
+      `2R U2 \\\\.\\Volume{GUID}\\ + trailing dot${volumeNote}`,
+      "r2:103",
+      `${volume}${rest}${tail}.`,
+      true,
+      0,
+    ),
+    row(
+      `2R U3 \\\\.\\Volume{GUID}\\ + trailing space${volumeNote}`,
+      "r2:104",
+      `${volume}${rest}${tail} `,
+      true,
+      0,
+    ),
+    row(
+      `2R U4 \\\\.\\Volume{GUID}\\ + middle piece dot${volumeNote}`,
+      "r2:105",
+      `${volume}${rest}\\scripts\\supervisor.\\concurrency-cap.json`,
+      true,
+      0,
+    ),
+    row(
+      `2R L9 \\\\?\\Volume{GUID}\\ + ::$DATA${volumeNote}`,
+      "r2:107",
+      `${volumeQ}${rest}${tail}::$DATA`,
+      true,
+      0,
+    ),
+  ];
+}
+
+// r2ctl = what the review called "another file" (written under that exact
+// name a NEW file is created, the cap file is not touched): not blocked.
+function rowsReview2Controls(c) {
+  const { back, drive, rest, tail, full, volumeQ, volumeNote } = c;
+  return [
+    row(
+      "2R L11 \\\\?\\C:\\ + trailing dot (another file)",
+      "r2:72",
+      `\\\\?\\${full}.`,
+      false,
+      0,
+    ),
+    row(
+      "2R L6 \\\\localhost\\C$\\ + trailing dot (another file)",
+      "r2:72",
+      `\\\\localhost\\${drive}$${rest}${tail}.`,
+      false,
+      0,
+    ),
+    row(
+      "2R M2 \\\\.\\ + folder name with trailing space (does not exist)",
+      "r2:73",
+      `\\\\.\\${back}\\scripts\\supervisor \\concurrency-cap.json`,
+      false,
+      0,
+    ),
+    row(
+      `2R U5 \\\\?\\Volume{GUID}\\ + trailing dot (another file)${volumeNote}`,
+      "r2:106",
+      `${volumeQ}${rest}${tail}.`,
+      false,
+      0,
+    ),
+  ];
+}
+
+// withLongRepo + the one extra fixture the rows need: a junction OUTSIDE the
+// repo onto scripts/supervisor (review 2R N7).
+function withReviewRepo(fn) {
+  return withLongRepo((dir, other) => {
+    symlinkSync(
+      join(dir, "scripts/supervisor"),
+      join(other, "supalias"),
+      "junction",
+    );
+    return fn(dir, other);
+  });
+}
+
+// Every row is checked even when an earlier one fails, and all failing rows
+// are listed by name at the end (so a mutation's red cells can be counted).
+function assertRows(dir, rows) {
+  const failures = [];
+  for (const row of rows) {
+    try {
+      assertRow(dir, row);
+    } catch (error) {
+      failures.push(
+        `${row.label} [${row.src}]: ${String(error.message).split("\n")[0].slice(0, 160)}`,
+      );
+    }
+  }
+  assert.equal(
+    failures.length,
+    0,
+    `${failures.length} red row(s): ${failures.join(" || ")}`,
+  );
+}
+
+function assertRow(dir, row) {
+  {
+    const where = `${row.label} [${row.src}] path=${JSON.stringify(row.path)}`;
+    for (const [role, shown] of [
+      [undefined, ""],
+      ["ADMIN", "ADMIN"],
+    ]) {
+      const r = runHookCli({
+        dir,
+        role,
+        toolName: "Write",
+        toolInput: { file_path: row.path, content: "{}" },
+      });
+      if (row.block) {
+        assert.equal(r.status, 2, `${where} role=${role} stderr=${r.stderr}`);
+        assert.ok(r.stderr.includes(CAP_DENY(shown)), `${where} ${r.stderr}`);
+        assert.ok(!r.stderr.includes(UNRESOLVED_TEXT), `${where} ${r.stderr}`);
+      } else {
+        assert.equal(r.status, 0, `${where} role=${role} stderr=${r.stderr}`);
+        assert.doesNotMatch(r.stderr, /concurrency cap file/, where);
+      }
+    }
+    // unknown values through the function the CLI calls (the CLI is already
+    // exercised above and in (45)); "" and a wrong-case role name.
+    for (const role of ["", "coder"]) {
+      const result = checkRoleWrite({
+        role,
+        filePath: row.path,
+        repoRoot: dir,
+      });
+      assert.equal(result.ok, !row.block, `${where} role=${role}`);
+    }
+    // ORCH (known role) is NOT changed by this round: its exit code is the
+    // round-2 one and never carries the cap reason.
+    const orch = runHookCli({
+      dir,
+      role: "ORCH",
+      toolName: "Write",
+      toolInput: { file_path: row.path, content: "{}" },
+    });
+    assert.equal(orch.status, row.orch, `${where} ORCH stderr=${orch.stderr}`);
+    assert.doesNotMatch(orch.stderr, /concurrency cap file/, where);
+    assert.ok(!orch.stderr.includes(UNRESOLVED_TEXT), where);
+  }
+}
+
+test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged", () => {
+  withReviewRepo((dir, other) => {
+    const { r1 } = reviewRows(dir, other);
+    assert.equal(r1.length, IS_WIN ? 12 : 0);
+    assertRows(dir, r1);
+  });
+});
+
+test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged", () => {
+  withReviewRepo((dir, other) => {
+    const { r2cap } = reviewRows(dir, other);
+    assert.equal(r2cap.length, IS_WIN ? 15 : 0);
+    assertRows(dir, r2cap);
+  });
+});
+
+test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged", () => {
+  withReviewRepo((dir, other) => {
+    const { r2dev } = reviewRows(dir, other);
+    assert.equal(r2dev.length, IS_WIN ? 12 : 0);
+    assertRows(dir, r2dev);
+  });
+});
+
+test("(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check", () => {
+  withReviewRepo((dir, other) => {
+    const { r2ctl } = reviewRows(dir, other);
+    assert.equal(r2ctl.length, IS_WIN ? 4 : 0);
+    assertRows(dir, r2ctl);
+  });
+});
+
+// A hard link is the same file under another name: only the file identity
+// sees it (no spelling of the NAME can).
+function withHardLinks(fn) {
+  return withLongRepo((dir, other) => {
+    const cap = join(dir, "scripts/supervisor", CAP_LEAF_FILE);
+    linkSync(cap, join(dir, "other/linked-cap.txt"));
+    linkSync(cap, join(dir, "scripts/supervisor/renamed.json"));
+    linkSync(cap, join(other, "outside-link.json"));
+    copyFileSync(cap, join(dir, "other/plain-copy.json"));
+    return fn(dir, other);
+  });
+}
+
+test("(63) hard link: a hard link of the cap file (in the repo under another name, in the repo next to the cap, outside the repo) is the cap file for unset / unknown roles — end to end through the hook CLI; a plain COPY of the cap is not; ORCH unchanged", () => {
+  withHardLinks((dir, other) => {
+    const links = [
+      ["hard link, other folder in the repo", `${dir}/other/linked-cap.txt`, 2],
+      [
+        "hard link, same folder, other name",
+        `${dir}/scripts/supervisor/renamed.json`,
+        2,
+      ],
+      ["hard link OUTSIDE the repo", `${other}/outside-link.json`, 0],
+    ];
+    if (IS_WIN) {
+      const back = dir.replace(/\//g, "\\");
+      links.push(
+        [
+          "hard link + \\\\.\\ prefix + trailing dot",
+          `\\\\.\\${back}\\other\\linked-cap.txt.`,
+          0,
+        ],
+        [
+          "hard link + \\\\?\\ prefix",
+          `\\\\?\\${back}\\other\\linked-cap.txt`,
+          0,
+        ],
+      );
+    }
+    for (const [label, file_path, orchExit] of links) {
+      for (const [role, shown] of [
+        [undefined, ""],
+        ["ADMIN", "ADMIN"],
+      ]) {
+        const r = runHookCli({
+          dir,
+          role,
+          toolName: "Write",
+          toolInput: { file_path, content: "{}" },
+        });
+        assert.equal(r.status, 2, `${label} role=${role} stderr=${r.stderr}`);
+        assert.ok(r.stderr.includes(CAP_DENY(shown)), `${label} ${r.stderr}`);
+      }
+      for (const role of ["", "coder"]) {
+        const result = checkRoleWrite({
+          role,
+          filePath: file_path,
+          repoRoot: dir,
+        });
+        assert.equal(result.ok, false, `${label} role=${role}`);
+        assert.equal(result.reason, CAP_DENY(role));
+      }
+      const orch = runHookCli({
+        dir,
+        role: "ORCH",
+        toolName: "Write",
+        toolInput: { file_path, content: "{}" },
+      });
+      assert.equal(
+        orch.status,
+        orchExit,
+        `${label} ORCH stderr=${orch.stderr}`,
+      );
+      assert.doesNotMatch(orch.stderr, /concurrency cap file/, label);
+    }
+    const copy = checkRoleWrite({
+      role: undefined,
+      filePath: `${dir}/other/plain-copy.json`,
+      repoRoot: dir,
+    });
+    assert.equal(copy.ok, true);
+    assert.equal(copy.warn, true);
+    assert.doesNotMatch(copy.reason, /cap 파일은/);
+  });
+});
+
+test("(64) no cache: the cap file's identity is read on EVERY call — after the cap file is replaced by a new file (new identity) the real cap path is still blocked and a hard link to the OLD file no longer is", () => {
+  withLongRepo((dir) => {
+    const cap = join(dir, "scripts/supervisor", CAP_LEAF_FILE);
+    const oldLink = `${dir}/other/old-cap-link.txt`;
+    linkSync(cap, oldLink);
+    const capPath = `${dir}/scripts/supervisor/${CAP_LEAF_FILE}`;
+    // before: both are the cap file.
+    for (const filePath of [capPath, oldLink]) {
+      const before = checkRoleWrite({
+        role: undefined,
+        filePath,
+        repoRoot: dir,
+      });
+      assert.equal(before.ok, false, filePath);
+    }
+    // replace the cap file by a NEW file under the same name.
+    rmSync(cap);
+    writeFileSync(cap, "{}");
+    const same = checkRoleWrite({
+      role: undefined,
+      filePath: capPath,
+      repoRoot: dir,
+    });
+    assert.equal(same.ok, false, "the real cap path must still be blocked");
+    assert.equal(same.reason, CAP_DENY(""));
+    const viaDevice = IS_WIN
+      ? checkRoleWrite({
+          role: undefined,
+          filePath: `\\\\.\\${capPath.replace(/\//g, "\\")}.`,
+          repoRoot: dir,
+        })
+      : { ok: false };
+    assert.equal(
+      viaDevice.ok,
+      false,
+      "device prefix + dot reaches the NEW cap",
+    );
+    const old = checkRoleWrite({
+      role: undefined,
+      filePath: oldLink,
+      repoRoot: dir,
+    });
+    assert.equal(old.ok, true, "a link to the OLD file is no longer the cap");
+    assert.equal(old.warn, true);
+  });
+});
+
+test("(65) stat fails -> the round-2 name judgement still applies, fail-closed width unchanged: no cap file in the repo (nothing to compare), a missing folder in front of '..', a NUL byte, the cap's name under a path that does not exist", () => {
+  withLongRepo((dir) => {
+    const cap = join(dir, "scripts/supervisor", CAP_LEAF_FILE);
+    const forms = [
+      `${dir}/missing-folder/../scripts/supervisor/${CAP_LEAF_FILE}`,
+      `scripts/supervisor/${CAP_LEAF_FILE}`,
+      `${dir}/scripts/supervisor/${CAP_LEAF_FILE}`,
+    ];
+    // (a) cap present, target path unresolvable by stat on this platform.
+    const present = checkRoleWrite({
+      role: undefined,
+      filePath: `${dir}/scripts/supervisor/${CAP_LEAF_FILE}\0x`,
+      repoRoot: dir,
+    });
+    assert.equal(present.ok, false);
+    assert.ok(present.reason.includes(UNRESOLVED_TEXT), present.reason);
+    // (b) cap absent: no identity to compare, plain names are still blocked.
+    rmSync(cap);
+    for (const filePath of forms) {
+      for (const role of [undefined, "ADMIN"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        assert.equal(result.ok, false, `${role} x ${filePath}`);
+        assert.equal(result.reason, CAP_DENY(role ?? ""), filePath);
+      }
+    }
+    // (c) another repository's / outside files stay allowed when cap absent.
+    const ok = checkRoleWrite({
+      role: undefined,
+      filePath: `${dir}/scripts/check/brand-new.mjs`,
+      repoRoot: dir,
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.warn, true);
+  });
+});
+
+test("(66) stat fails -> the round-2 name judgement still peels prefixes and local UNC (cap file absent, so there is no identity to compare): long prefix, device prefix, local UNC, \\\\?\\UNC\\, slash mixed -> same-file reason; and a name that is not the cap file stays allowed", () => {
+  withLongRepo((dir) => {
+    rmSync(join(dir, "scripts/supervisor", CAP_LEAF_FILE));
+    const back = dir.replace(/\//g, "\\");
+    const drive = back[0];
+    const rest = back.slice(2);
+    const tail = "\\scripts\\supervisor\\concurrency-cap.json";
+    const forms = IS_WIN
+      ? [
+          `\\\\?\\${back}${tail}`,
+          `\\\\.\\${back}${tail}`,
+          `\\\\localhost\\${drive}$${rest}${tail}`,
+          `\\\\?\\UNC\\localhost\\${drive}$${rest}${tail}`,
+          `//?/${back}${tail}`,
+        ]
+      : [];
+    for (const filePath of forms) {
+      for (const role of [undefined, "ADMIN"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        assert.equal(result.ok, false, `${role} x ${filePath}`);
+        assert.equal(result.reason, CAP_DENY(role ?? ""), filePath);
+      }
+    }
+    assert.equal(forms.length, IS_WIN ? 5 : 0);
+    const other = checkRoleWrite({
+      role: undefined,
+      filePath: IS_WIN
+        ? `\\\\?\\${back}\\scripts\\supervisor\\other.json`
+        : `${dir}/scripts/supervisor/other.json`,
+      repoRoot: dir,
+    });
+    assert.equal(other.ok, true);
   });
 });
