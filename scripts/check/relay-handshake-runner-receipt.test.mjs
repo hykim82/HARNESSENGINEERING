@@ -13,11 +13,18 @@
 // 스스로 쓰는 영수증)을 요구한다.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   checkRelayHandshake,
   resolveRunnerReceiptVerdict,
@@ -50,8 +57,24 @@ const RELAY_HANDSHAKE_PATH = join(HERE, "relay-handshake.mjs");
 // imports resolve only if these are copied alongside it.
 const SIBLING_DEPS = RELAY_HANDSHAKE_STATIC_SIBLINGS;
 
+// HYK-510 2R 조각 a(판정 2322 §3-3 ④): 픽스처 폴더가 공용 임시 폴더 «바로 아래»라서 프로덕션의
+// «저장소 루트 찾기»(retirement-auto-author-shadow-cli.mjs findGitEntry)가 `<임시폴더>/.git` 과
+// 조상의 `.git` 까지 올라가 확인했다(추적 실측). 실행마다 새 합성 부모(mkdtemp) «안»에 픽스처를
+// 만들고, 그 부모에 `.git` 경계(유효하지 않은 gitfile)를 둬 탐색이 거기서 멈추게 한다 -- JS 탐색은
+// 파일이라 startDir 를 돌려주고(`.git` 이 아무 데도 없을 때와 같은 값), git 은 fail-closed(저장소
+// 아님)로 끝난다. 폴더 안에서 `git init` 하는 픽스처는 자기 `.git` 이 먼저 잡힌다. 프로덕션 무변.
+const SYNTHETIC_PARENT = mkdtempSync(join(tmpdir(), "hyk510-rr-parent-"));
+writeFileSync(
+  join(SYNTHETIC_PARENT, ".git"),
+  "HYK-510 synthetic repo boundary -- not a git repository\n",
+  "utf8",
+);
+process.on("exit", () => {
+  rmSync(SYNTHETIC_PARENT, { recursive: true, force: true });
+});
+
 function withFixtureDir(prefix, fn) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(SYNTHETIC_PARENT, prefix));
   try {
     return fn(dir);
   } finally {
@@ -64,7 +87,7 @@ function withFixtureDir(prefix, fn) {
 // rmSync가 그 비동기 작업이 실제로 끝나기 «전에» dir를 지운다(경쟁 조건) --
 // 아래 되돌림 변이 시험들(async fn)은 반드시 이 변형을 쓰고 반드시 await한다.
 async function withFixtureDirAsync(prefix, fn) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = mkdtempSync(join(SYNTHETIC_PARENT, prefix));
   try {
     return await fn(dir);
   } finally {
@@ -1189,4 +1212,55 @@ test("(rs-e1)★ 되돌림 변이: runner_status 검사를 제거하면 -- (rs-1
     src,
     "원본 relay-handshake.mjs는 한 바이트도 변경되지 않았다",
   );
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 조각 a(판정 2322 §3-3 ④) -- `<임시폴더>/.git` 이 «있어도» 같은 결과(1/1).
+// 합성 TMP(env TEMP/TMP/TMPDIR 를 자식에 주입 -- 실제 os.tmpdir() 에는 아무것도 만들지 않는다)
+// 의 루트에 진짜 `git init` 저장소 + `.harness/admission-ledger-path.json` 포인터(합성 독
+// 원장)를 두고, 자식이 정상 경로 두 칸((rr-ok) · (rr-d))만 돌려 둘 다 초록이고 적대 TMP 에
+// 새로 생긴 것이 0 임을 본다.
+// ---------------------------------------------------------------------------
+test("HYK-510 2R a: 공용 임시 폴더 루트에 진짜 `.git` 저장소 + `.harness` 포인터가 있어도(합성 TMP 주입) 같은 결과 · 적대 TMP 에 새로 생긴 것 0 (1/1)", () => {
+  if (process.env.HYK510_HOSTILE_TMP_CHILD === "1") return;
+  const hostile = mkdtempSync(join(tmpdir(), "hyk510-hostile-tmp-"));
+  try {
+    execFileSync("git", ["init", "--quiet", "-b", "main"], { cwd: hostile });
+    mkdirSync(join(hostile, ".harness"), { recursive: true });
+    writeFileSync(
+      join(hostile, ".harness", "admission-ledger-path.json"),
+      JSON.stringify({ ledgerPath: join(hostile, "poison-ledger.jsonl") }),
+      "utf8",
+    );
+    const before = readdirSync(hostile).sort();
+    // 자식은 «새 node --test 실행» -- 부모 러너가 심은 NODE_TEST_CONTEXT 를 물려주면
+    // "run() is being called recursively" 로 파일을 건너뛴다.
+    const childEnv = {
+      ...process.env,
+      TEMP: hostile,
+      TMP: hostile,
+      TMPDIR: hostile,
+      HYK510_HOSTILE_TMP_CHILD: "1",
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+    const r = spawnSync(
+      process.execPath,
+      [
+        "--test",
+        "--test-reporter=tap",
+        "--test-name-pattern=\\(rr-ok\\)",
+        "--test-name-pattern=\\(rr-d\\)",
+        fileURLToPath(import.meta.url),
+      ],
+      { encoding: "utf8", env: childEnv },
+    );
+    const out = `${r.stdout}\n${r.stderr}`;
+    assert.equal(r.status, 0, out);
+    assert.match(r.stdout, /^# tests 2$/m, out);
+    assert.match(r.stdout, /^# pass 2$/m, out);
+    assert.match(r.stdout, /^# fail 0$/m, out);
+    assert.deepEqual(readdirSync(hostile).sort(), before);
+  } finally {
+    rmSync(hostile, { recursive: true, force: true });
+  }
 });

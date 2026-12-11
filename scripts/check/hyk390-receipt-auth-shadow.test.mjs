@@ -30,7 +30,7 @@ import {
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { checkRelayHandshake } from "./relay-handshake.mjs";
 import { isolatedChildEnv } from "./admission-ledger-env-isolation.mjs";
 
@@ -40,6 +40,17 @@ const SHADOW_SUFFIX = ".auth-shadow.jsonl";
 const SHADOW_FALLBACK_NAME = "dispatch-receipt-auth-shadow.jsonl";
 
 const SCRATCH_ROOT = mkdtempSync(join(tmpdir(), "hyk390-shadow-"));
+// HYK-510 2R 조각 a(판정 2322 §3-3 ④): 합성 세계가 공용 임시 폴더 «바로 아래»라서 프로덕션의
+// «저장소 루트 찾기»(retirement-auto-author-shadow-cli.mjs findGitEntry · relay-handshake.mjs
+// `git rev-parse`)가 `<임시폴더>/.git` 과 그 위 조상의 `.git` 까지 올라가 확인했다(추적 실측:
+// 이 파일 단독 실행 중 `<TMP>/.git` 확인 63회 · 관제실 아님). 합성 루트 «안»에 `.git` 경계(유효하지
+// 않은 gitfile)를 둬 탐색이 거기서 멈추게 한다 -- JS 탐색은 파일이라 startDir 를 돌려주고(`.git` 이
+// 아무 데도 없을 때와 같은 값), git 은 fail-closed(저장소 아님)로 끝난다. 프로덕션은 무변.
+writeFileSync(
+  join(SCRATCH_ROOT, ".git"),
+  "HYK-510 synthetic repo boundary -- not a git repository\n",
+  "utf8",
+);
 after(() => {
   rmSync(SCRATCH_ROOT, { recursive: true, force: true });
 });
@@ -955,4 +966,59 @@ test("(CLI) 실 CLI 진입 · 종료 코드 0 · stderr 에 그림자가 새지 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].verdict, V.LOOKUP_FAILED);
   assert.equal(rows[0].evidence.lookup_failure, "lookup_not_wired");
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 조각 a(판정 2322 §3-3 ④) -- `<임시폴더>/.git` 이 «있어도» 같은 결과(1/1).
+// 합성 TMP(env TEMP/TMP/TMPDIR 를 자식에 주입 -- 실제 os.tmpdir() 에는 아무것도 만들지 않는다)
+// 를 «적대적»으로 꾸민다: 그 루트에 진짜 `git init` 저장소 + `.harness/admission-ledger-path.json`
+// 포인터(합성 독 원장을 가리킴)를 둔다. 합성 세계 «밖»으로 올라가 그 포인터를 읽는 프로덕션
+// 길이 있으면, 아래 두 칸(원장 경로 없음 · 실 CLI 진입)이 다른 결과를 낸다. 자식은 두 칸만
+// 돌리고(이름 필터), 끝난 뒤 적대 TMP 에 아무것도 새로 생기지 않았음을 본다.
+// ---------------------------------------------------------------------------
+test("HYK-510 2R a: 공용 임시 폴더 루트에 진짜 `.git` 저장소 + `.harness` 포인터가 있어도(합성 TMP 주입) 합성 세계 밖을 보지 않는다 -- 같은 결과 · 새로 생긴 것 0 (1/1)", () => {
+  if (process.env.HYK510_HOSTILE_TMP_CHILD === "1") return;
+  const hostile = mkdtempSync(join(tmpdir(), "hyk510-hostile-tmp-"));
+  try {
+    execFileSync("git", ["init", "--quiet", "-b", "main"], { cwd: hostile });
+    mkdirSync(join(hostile, ".harness"), { recursive: true });
+    const poisonLedger = join(hostile, "poison-ledger.jsonl");
+    writeFileSync(
+      join(hostile, ".harness", "admission-ledger-path.json"),
+      JSON.stringify({ ledgerPath: poisonLedger }),
+      "utf8",
+    );
+    const before = readdirSync(hostile).sort();
+    // 자식은 «새 node --test 실행» 이다 -- 부모 러너가 심은 NODE_TEST_CONTEXT 를 물려주면
+    // "run() is being called recursively" 로 파일을 건너뛴다(자식 러너가 자기 파일 프로세스에
+    // 새로 심는다).
+    const childEnv = {
+      ...process.env,
+      TEMP: hostile,
+      TMP: hostile,
+      TMPDIR: hostile,
+      HYK510_HOSTILE_TMP_CHILD: "1",
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+    const r = spawnSync(
+      process.execPath,
+      [
+        "--test",
+        "--test-reporter=tap",
+        "--test-name-pattern=원장 경로가 전혀 없다",
+        "--test-name-pattern=실 CLI 진입",
+        fileURLToPath(import.meta.url),
+      ],
+      { encoding: "utf8", env: childEnv },
+    );
+    const out = `${r.stdout}\n${r.stderr}`;
+    assert.equal(r.status, 0, out);
+    assert.match(r.stdout, /^# tests 2$/m, out);
+    assert.match(r.stdout, /^# pass 2$/m, out);
+    assert.match(r.stdout, /^# fail 0$/m, out);
+    assert.deepEqual(readdirSync(hostile).sort(), before);
+    assert.equal(existsSync(poisonLedger), false);
+  } finally {
+    rmSync(hostile, { recursive: true, force: true });
+  }
 });

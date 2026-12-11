@@ -114,7 +114,21 @@ function ledgerWithOneActive() {
 }
 
 function runWatchRun(args) {
-  return spawnSync("node", [WATCH_RUN_PATH, ...args], { encoding: "utf8" });
+  // HYK-510 2R 조각 a(판정 2322 §3-1): 이 파일의 칸들은 `--repo-root ROOT`(이 저장소)로 자식을
+  // 돌려, 자식이 실제 워크트리들을 열거해 관제실 `watch/dispatch-start-observations.json` 에
+  // 관측을 이어붙였다(2026-12-11 단독 실행 전후 sha 실측). 칸마다 이미 주는 `--watch-dir`
+  // (합성 mkdtemp) 안으로 그 저장소를 돌린다 -- 단언 무변.
+  const watchDirIdx = args.indexOf("--watch-dir");
+  const injected =
+    watchDirIdx >= 0 && typeof args[watchDirIdx + 1] === "string"
+      ? [
+          "--dispatch-start-store",
+          join(args[watchDirIdx + 1], "dispatch-start-observations.json"),
+        ]
+      : [];
+  return spawnSync("node", [WATCH_RUN_PATH, ...args, ...injected], {
+    encoding: "utf8",
+  });
 }
 
 function lastWatchLogLine(watchDir) {

@@ -19,6 +19,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   judgeSeatLivenessForRepo,
   SEAT_LIVENESS_WIRE_STATUS,
@@ -28,7 +30,11 @@ import {
   DELIVERED_SEAT_REASON,
 } from "../relay/adapters/orca-adapter.mjs";
 
-const SCRATCH_ROOT = join(tmpdir(), "hyk413-seat-projection-scratch");
+// HYK-510 2R 조각 a(판정 2322 §3-3): 공용 임시 폴더 바로 아래 «고정 이름»이면 같은 시험을
+// 동시에 도는 두 실행이 서로의 루트를 `after` 에서 지운다 -- 실행마다 새 mkdtemp 부모로 바꾼다.
+const SCRATCH_ROOT = mkdtempSync(
+  join(tmpdir(), "hyk413-seat-projection-scratch-"),
+);
 
 function withFixtureDir(prefix, fn) {
   mkdirSync(SCRATCH_ROOT, { recursive: true });
@@ -247,4 +253,38 @@ test("★ audit distinguishability at the SUPERVISOR PROJECTION point: ⓐ/ⓑ/�
     3,
     "ⓐ/ⓑ/ⓒ observationReason must be pairwise distinct",
   );
+});
+
+// ---- HYK-510 2R 조각 a(판정 2322 §3-3) -- 고정 scratch 루트 동시 실행 충돌 칸(1/1) ----
+// 이 파일(과 같은 모양의 scratch 루트 4파일)은 예전에 공용 임시 폴더 바로 아래 «고정 이름»
+// 루트를 두고 각 실행의 `after` 가 그 루트째 지웠다 -- 같은 시험을 동시에 도는 두 실행이
+// 서로의 루트를 지울 수 있었다. 실행마다 새 mkdtemp 부모로 바꾼 뒤 «같은 시험 파일»을 두
+// 자식 프로세스로 «동시에» 돌려 둘 다 초록이어야 한다(3라운드 · 자식 6개). 자식 안에서는
+// 이 칸 자신이 재귀하지 않는다(env 표지 -- 조용한 skip 이 아니라 즉시 통과).
+test("HYK-510 2R a: 같은 시험 파일을 두 자식 프로세스로 동시에 돌려도 둘 다 초록이다(scratch 루트가 실행마다 따로) (3라운드 × 2자식)", async () => {
+  if (process.env.HYK510_CONCURRENT_CHILD === "1") return;
+  const self = fileURLToPath(import.meta.url);
+  // 자식은 «새 node --test 실행» 이다 -- 부모 러너가 심은 NODE_TEST_CONTEXT 를 물려주면
+  // "run() is being called recursively" 로 파일을 건너뛴다(자식 러너가 새로 심는다).
+  const childEnv = { ...process.env, HYK510_CONCURRENT_CHILD: "1" };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const runChild = () =>
+    new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        ["--test", "--test-reporter=tap", self],
+        { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("close", (code) => resolve({ code, out }));
+    });
+  for (let round = 0; round < 3; round++) {
+    const results = await Promise.all([runChild(), runChild()]);
+    for (const r of results) {
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /^# fail 0$/m, r.out);
+    }
+  }
 });
