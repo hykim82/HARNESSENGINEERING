@@ -588,3 +588,119 @@ test("HYK-419-aas ⓑ 작성기가 만드는 파일 쓰기 흔적 0: 재확인�
   assert.equal(result.reason, "DONE_TIMESTAMP_NOT_PARSEABLE");
   assert.deepEqual(readdirSync(dir).sort(), before);
 });
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-2 (판정 1520 §2 · P2-1) -- droppedAtResolver 주입.
+// 기대값은 손으로 적은 값. live 결과(DONE 20:00)와 live task 파일(dropped_at
+// 21:00 = 1R 판이면 DONE_PREDATES 가 true)을 고정해 두고 «출처»만 바꿔 본다.
+// ---------------------------------------------------------------------------
+function as2PredatesDir(prefix) {
+  const dir = aasDir(prefix);
+  writeFileSync(join(dir, "coder.md"), AAS_DONE_OK, "utf8");
+  writeFileSync(
+    join(dir, "coder-task.md"),
+    "task_id: x\ndropped_at: 2026-09-03 21:00 KST\n",
+    "utf8",
+  );
+  return dir;
+}
+
+function as2Recheck(dir, droppedAtResolver) {
+  return recheckBlockReasonForAutoAuthorShadow({
+    role: "coder",
+    harnessTaskLabel: AAS_LABEL,
+    harnessDir: dir,
+    ledgerPath: undefined,
+    droppedAtResolver,
+  });
+}
+
+test("HYK-419-as2 ⓒ 주입 출처가 있으면 live task 파일의 dropped_at 은 쓰이지 않는다(1R 판 출처 차이 = P2-1)", () => {
+  const dir = as2PredatesDir("as2-resolver-");
+  // 주입 없음 = 1R 의 옛 읽기: live 21:00 > DONE 20:00 -> true(호환용으로 남긴 경로).
+  assert.equal(as2Recheck(dir, undefined).reason, "DONE_PREDATES_DROPPED_AT");
+  // 정본이 «사본에서 19:00» 을 돌려주면 live 21:00 은 무시되고 false.
+  const fromArchive = as2Recheck(dir, () => "2026-09-03 19:00 KST");
+  assert.deepEqual(
+    [fromArchive.reason, fromArchive.confirmed, fromArchive.via],
+    ["none", false, "none"],
+  );
+  // 정본이 «21:00» 을 돌려주면 true.
+  const sameAsCanonical = as2Recheck(dir, () => "2026-09-03 21:00 KST");
+  assert.deepEqual(
+    [sameAsCanonical.reason, sameAsCanonical.confirmed],
+    ["DONE_PREDATES_DROPPED_AT", true],
+  );
+});
+
+test("HYK-419-as2 ⓒ 주입 출처가 값을 못 주면(undefined · 빈 문자열 · 던짐) dropped_at 없음으로 접혀 false -- live 파일로 되돌아가지 않는다", () => {
+  const dir = as2PredatesDir("as2-resolver-none-");
+  for (const resolver of [
+    () => undefined,
+    () => "",
+    () => "   ",
+    () => null,
+    () => {
+      throw new Error("boom");
+    },
+  ]) {
+    const result = as2Recheck(dir, resolver);
+    assert.deepEqual(
+      [result.reason, result.confirmed, result.via],
+      ["none", false, "none"],
+    );
+  }
+});
+
+test("HYK-419-as2 ⓒ 주입 출처가 던져도 그 실패는 dropped_at 한 칸에만 머문다 -- 다른 사유(DONE 시각 파싱 불가)의 재확인은 그대로 참", () => {
+  const dir = aasDir("as2-resolver-throw-isolated-");
+  writeFileSync(
+    join(dir, "coder.md"),
+    ">>> DONE: CODER @ not-a-time\n",
+    "utf8",
+  );
+  const result = as2Recheck(dir, () => {
+    throw new Error("boom");
+  });
+  assert.deepEqual(
+    [result.reason, result.confirmed, result.via],
+    ["DONE_TIMESTAMP_NOT_PARSEABLE", true, "confirmRetirementBlockReason"],
+  );
+});
+
+test("HYK-419-as2 ⓓ 거부 기록으로 확인된 라운드는 기록에 실을 evidenceReceiptPath 를 돌려준다(사유 판정은 그대로)", () => {
+  const dir = aasDir("as2-evidence-path-");
+  const resultText = AAS_DONE_OK;
+  writeFileSync(join(dir, "coder.md"), resultText, "utf8");
+  buildRunnerContractRefusalFixture({ harnessDir: dir, resultText });
+  // 위 픽스처가 쓰는 거부 기록 파일명 = coder-runner-contract-refused-test.json
+  // (라벨 «test» -- 파일명 규칙 receipts/<role>-runner-contract-refused-<라벨>.json).
+  const result = recheckBlockReasonForAutoAuthorShadow({
+    role: "coder",
+    harnessTaskLabel: "test",
+    harnessDir: dir,
+    droppedAtResolver: () => undefined,
+  });
+  assert.deepEqual(
+    [result.reason, result.confirmed, result.via],
+    [
+      "CONSUMPTION_REFUSED_RUNNER_CONTRACT",
+      true,
+      "confirmRetirementBlockReason",
+    ],
+  );
+  assert.equal(
+    result.evidenceReceiptPath.replace(/\\/g, "/"),
+    "receipts/coder-runner-contract-refused-test.json",
+  );
+  // 다른 사유로 확인된 라운드는 증거 경로가 없다.
+  const plain = aasDir("as2-evidence-path-plain-");
+  writeFileSync(
+    join(plain, "coder.md"),
+    ">>> DONE: CODER @ not-a-time\n",
+    "utf8",
+  );
+  const timestamp = as2Recheck(plain, () => undefined);
+  assert.equal(timestamp.reason, "DONE_TIMESTAMP_NOT_PARSEABLE");
+  assert.equal(timestamp.evidenceReceiptPath, undefined);
+});
