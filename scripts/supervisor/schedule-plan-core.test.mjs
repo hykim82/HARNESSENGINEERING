@@ -396,9 +396,17 @@ test(
     // (ROOT)의 «실제 워크트리들»을 열거해 관제실 `watch/dispatch-start-observations.json`
     // 에 관측을 이어붙였다(2026-12-11 단독 실행 전후 sha 실측: 두 실제 워크트리 키 갱신).
     // 합성 관측 파일 경로를 주입해 그 쓰기를 이 칸이 만든 합성 폴더로 돌린다 -- 단언은 무변.
+    // HYK-476 조각 C (칸 3): 이 자식(watch-run CLI)은 부분 집계 단계에서 기본값
+    // `DEFAULT_EXTRA_REPO_ROOTS`(실제 에디터 저장소 경로)를 읽었다(개발 PC = 실물을
+    // 스캔 · 경로가 없는 CI = «경로 없음» 분기 -- 단언은 둘을 못 가른다). watch-run
+    // CLI 에는 extra-root 주입 인자가 없어(프로덕션 무변), 위 두 인자와 같은 꼴로
+    // 이 시험이 단계 자체를 끄는 인자를 덧붙인다. 단언(watch.log · last-run.json
+    // 생성)은 부분 집계 결과에 기대지 않는다 -- 그 단계의 거동은 watch-run-partial-
+    // count.test.mjs · partial-count-wire.test.mjs 가 합성 입력으로 따로 덮는다.
     const restArgs = [
       ...restTokens.map((t) => t.replace(/^"|"$/g, "")),
       "--no-reach",
+      "--no-partial-count",
       "--dispatch-start-store",
       join(watchDir, "dispatch-start-observations.json"),
     ];
