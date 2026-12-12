@@ -621,7 +621,7 @@ const REAL_REGISTRY_PATH = fileURLToPath(
   new URL("./ci-legit-skips.json", import.meta.url),
 );
 
-test("실제 등록부: 읽히고, 항목은 «정확히» 15개(id 손글씨 리터럴 · 이상/이하 비교 아님)이며 각 항목에 사유·근거·why_ci_cannot·recheck_when 이 있다", () => {
+test("실제 등록부: 읽히고, 항목은 «정확히» 25개(id 손글씨 리터럴 · 이상/이하 비교 아님)이며 각 항목에 사유·근거·why_ci_cannot·recheck_when 이 있다", () => {
   const reg = loadRegistry(REAL_REGISTRY_PATH);
   assert.equal(reg.ok, true, `registry error: ${reg.error}`);
   // 1520 §1-2 ⓑ: the registry is EXACTLY this list, in this order. Not
@@ -645,9 +645,19 @@ test("실제 등록부: 읽히고, 항목은 «정확히» 15개(id 손글씨 �
       "hyk468-live-fixture",
       "hyk501-n11-launcher-dryrun-first",
       "hyk501-n11-explicit-overrides",
+      "role-guard-win-only-51",
+      "role-guard-win-only-52",
+      "role-guard-win-only-53",
+      "role-guard-win-only-58",
+      "role-guard-win-only-59",
+      "role-guard-win-only-60",
+      "role-guard-win-only-61",
+      "role-guard-win-only-62",
+      "schedule-plan-conhost-exec",
+      "install-net-closure-real-lock",
     ],
   );
-  assert.equal(reg.entries.length, 15);
+  assert.equal(reg.entries.length, 25);
   for (const e of reg.entries) {
     assert.ok(e.reason.length > 10, `${e.id}: reason too short`);
     assert.ok(e.basis.length > 10, `${e.id}: basis too short`);
@@ -751,10 +761,11 @@ test("실제 등록부: 정당 skip 7건의 실제 시험 이름 조각이 모�
       ]),
     );
     const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
-    // 7 registered, 0 NOT registered. The registry now has 15 entries, so the
-    // 8 added by 1b are unseen in THIS log (shown by id, 8 = the id cap).
+    // 7 registered, 0 NOT registered. The registry now has 25 entries, so the
+    // 18 added after the first 7 are unseen in THIS log (shown by id: 8 = the
+    // id cap, then "(+10 more)").
     assert.deepEqual(res.lines, [
-      "::notice title=ci-skip-observe::run 1 [main]: 7 skipped · 7 registered · 0 NOT registered · 8 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe::run 1 [main]: 7 skipped · 7 registered · 0 NOT registered · 18 registry entries unseen · shadow (job result unchanged)",
       "::notice title=ci-skip-observe registered::registered skipped cells (7):" +
         "%0A[control-room-dispatch-worker] 실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip -- control room absent" +
         "%0A[settings-local-guard-47] (47) real-repo regression guard: the actual enforcement-inventory.json + the actual repo .claude/se… -- settings.local.json absent" +
@@ -763,7 +774,7 @@ test("실제 등록부: 정당 skip 7건의 실제 시험 이름 조각이 모�
         "%0A[installed-hooks-same-modules] NC-1 install/measurement (environment-conditional): the INSTALLED copies (when present) reference t… -- no installed hooks" +
         "%0A[installed-hooks-second-checkout] NC-1 install/measurement (additional, environment-conditional): the same location-dependent mechani… -- no second checkout" +
         "%0A[installed-precommit-gitleaks-copy] NC-1 gitleaks/measurement (environment-conditional): the INSTALLED pre-commit copy (when present) a… -- no installed hooks",
-      "::notice title=ci-skip-observe registry-unseen::8 registry entries matched no skipped cell this run: codex-doctor-baseline, codex-doctor-override-flip, codex-doctor-mangled-key, claude-doctor-autoupdater, derive-effect-b5-driveless, hyk468-live-fixture, hyk501-n11-launcher-dryrun-first, hyk501-n11-explicit-overrides",
+      "::notice title=ci-skip-observe registry-unseen::18 registry entries matched no skipped cell this run: codex-doctor-baseline, codex-doctor-override-flip, codex-doctor-mangled-key, claude-doctor-autoupdater, derive-effect-b5-driveless, hyk468-live-fixture, hyk501-n11-launcher-dryrun-first, hyk501-n11-explicit-overrides (+10 more)",
     ]);
   });
 });
@@ -843,6 +854,59 @@ const CI_CELLS_OLD_7 = [
   ],
 ];
 
+// HYK-368-register-unregistered-10-1: the 10 cells the CI notice of PR 410
+// (check-run 150395702658) listed as NOT registered. The 8 role-guard names +
+// reason are the real skip lines of `ROLE_GUARD_TEST_FORCE_NON_WIN=1 node --test
+// --test-reporter=spec scripts/check/role-guard.test.mjs` (8 skipped); the other
+// two are copied from their test sources (schedule-plan-core.test.mjs :335/:339,
+// install-net-closure.test.mjs :1825/:1830). HONEST LIMIT: the last two are
+// source literals, not a measured skip line (they run on Windows), and no Linux /
+// Node 20 run was possible here.
+const ROLE_GUARD_WIN_ONLY_REASON =
+  "Windows-only path spelling (long-path / device prefix, UNC, 8.3 short name, junction, drive letter): on Linux/macOS these are ordinary file names, not another name of the same file, so there is no identity to compare; the same meaning is run on Linux with substitute inputs in (51)/(52) (symlink, '..', './', '//', case) and in (54) (symlink) and (63) (hard link)";
+const CI_CELLS_NEW_10 = [
+  [
+    "(51-win) CLI: the cap file spelled the Windows-only ways (long-prefix, device-prefix, local UNC, 8.3 root, 8.3 leaf) -> exit 2 with the SAME-FILE reason (Windows only; on Linux/macOS (51) runs the substitute inputs)",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(52-win) CLI: known role ORCH + the Windows-only spellings stays exactly as before (Windows only; on Linux/macOS (52) runs the substitute inputs)",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share) are the cap file too",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(58) fail closed, forms that cannot be mapped to a local path are judged by name: cap file name or an 8.3-looking segment -> denied; ordinary names -> allowed",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check",
+    ROLE_GUARD_WIN_ONLY_REASON,
+  ],
+  [
+    "HYK-369 P1-3: buildSchedulePlan이 실제로 만드는 plan.commandLine 문자열 그대로 돌리면 watch.log/last-run.json이 생긴다 -- admission 세 변수가 떠 있어도 같은 결과(1/1)",
+    "Windows 전용(schtasks/conhost) -- 다른 플랫폼에서는 실행 자체가 성립하지 않는다",
+  ],
+  [
+    "install-net-closure ⓓ (Windows only): removeSyntheticTarget's real rmSync call rides out a real, transient open-handle Windows file lock",
+    "실제 파일 잠금은 Windows 전용 의미론(FileShare.None 열린 핸들이 rmSync의 삭제를 막음) -- Linux/macOS 에서는 열린 fd가 있어도 unlink가 막히지 않아 이 칸이 재현하는 경합 자체가 생기지 않는다(review-3R lockprobe 실측과 같은 posture, 이 라운드는 포터블화를 시도하지 않는다)",
+  ],
+];
+
 function ciLog(cells) {
   return spec([
     ...cells.map(([name, reason]) => skipLine(name, reason)),
@@ -850,28 +914,28 @@ function ciLog(cells) {
   ]);
 }
 
-test("1b ⓓ: 이번 CI 런의 skip 칸 이름(옛 7 + 새 8 = 15칸)을 합성 spec 로그로 넣으면 «0 NOT registered · 0 registry entries unseen» 이고 등록 안 notice 에 15줄이 다 있다", () => {
+test("1b ⓓ: 이번 CI 런의 skip 칸 이름(옛 7 + 새 8 + 새 10 = 25칸)을 합성 spec 로그로 넣으면 «0 NOT registered · 0 registry entries unseen» 이고 등록 안 notice 에 25줄이 다 있다", () => {
   withDir((dir) => {
     writeLog(
       dir,
       "full-runner-1.log",
-      ciLog([...CI_CELLS_OLD_7, ...CI_CELLS_NEW_8]),
+      ciLog([...CI_CELLS_OLD_7, ...CI_CELLS_NEW_8, ...CI_CELLS_NEW_10]),
     );
     const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
     assert.equal(res.rc, 0);
     assert.equal(res.lines.length, 2, res.lines.join("\n"));
     assert.equal(
       res.lines[0],
-      "::notice title=ci-skip-observe::run 1 [main]: 15 skipped · 15 registered · 0 NOT registered · 0 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe::run 1 [main]: 25 skipped · 25 registered · 0 NOT registered · 0 registry entries unseen · shadow (job result unchanged)",
     );
     const body = res.lines[1]
       .slice("::notice title=ci-skip-observe registered::".length)
       .split("%0A");
-    assert.equal(body.length, 16); // header + 15
-    assert.equal(body[0], "registered skipped cells (15):");
+    assert.equal(body.length, 26); // header + 25
+    assert.equal(body[0], "registered skipped cells (25):");
     // the 8 added ids appear, in log order, each on its own line
     assert.deepEqual(
-      body.slice(8).map((l) => l.slice(0, l.indexOf("]") + 1)),
+      body.slice(8, 16).map((l) => l.slice(0, l.indexOf("]") + 1)),
       [
         "[codex-doctor-baseline]",
         "[codex-doctor-override-flip]",
@@ -881,6 +945,24 @@ test("1b ⓓ: 이번 CI 런의 skip 칸 이름(옛 7 + 새 8 = 15칸)을 합성 
         "[hyk468-live-fixture]",
         "[hyk501-n11-launcher-dryrun-first]",
         "[hyk501-n11-explicit-overrides]",
+      ],
+    );
+    // the 10 cells added by HYK-368-register-unregistered-10-1: each log cell
+    // lands on its OWN entry (first match wins, so an overlapping name_contains
+    // would show up here as another id)
+    assert.deepEqual(
+      body.slice(16).map((l) => l.slice(0, l.indexOf("]") + 1)),
+      [
+        "[role-guard-win-only-51]",
+        "[role-guard-win-only-52]",
+        "[role-guard-win-only-53]",
+        "[role-guard-win-only-58]",
+        "[role-guard-win-only-59]",
+        "[role-guard-win-only-60]",
+        "[role-guard-win-only-61]",
+        "[role-guard-win-only-62]",
+        "[schedule-plan-conhost-exec]",
+        "[install-net-closure-real-lock]",
       ],
     );
     // `DISABLE_AUTOUPDATER=1` is shown as `[filtered]` (scrubName treats
@@ -898,11 +980,15 @@ test("1b ⓓ 변이: 새 8칸 중 N11 두 칸의 이름이 코드와 어긋나�
       name.replace("(synthetic drive, Windows)", "(synthetic drive, Linux)"),
       reason,
     ]);
-    writeLog(dir, "full-runner-1.log", ciLog([...CI_CELLS_OLD_7, ...typoed]));
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      ciLog([...CI_CELLS_OLD_7, ...typoed, ...CI_CELLS_NEW_10]),
+    );
     const res = observeSkips({ dir, registryPath: REAL_REGISTRY_PATH });
     assert.equal(
       res.lines[0],
-      "::notice title=ci-skip-observe::run 1 [main]: 15 skipped · 13 registered · 2 NOT registered · 2 registry entries unseen · shadow (job result unchanged)",
+      "::notice title=ci-skip-observe::run 1 [main]: 25 skipped · 23 registered · 2 NOT registered · 2 registry entries unseen · shadow (job result unchanged)",
     );
     assert.equal(
       res.lines[1],
