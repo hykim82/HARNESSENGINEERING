@@ -202,6 +202,9 @@ function runWatchRun(mainDir, watchDir) {
     repoRoot: mainDir,
     watchDir,
     detectorPath: DETECTOR_PATH,
+    // HYK-510 2R 조각 a(판정 2322 §3-1): 자식 감지기의 좌석 시작 관측 저장소를 이 칸의
+    // 합성 watchDir 로 돌린다 -- 관제실 `watch/dispatch-start-observations.json` 접촉 0.
+    dispatchStartStorePath: join(watchDir, "dispatch-start-observations.json"),
   });
 }
 
@@ -471,6 +474,10 @@ test("★CLI 배선 실측: node watch-run.mjs --repo-root <이 저장소> 를 �
         watchDir,
         "--no-reach",
         "--no-partial-count",
+        // HYK-510 2R 조각 a(판정 2322 §3-1): 이 칸의 자식은 이 저장소(ROOT)의 «실제 워크트리들»을
+        // 열거해 관제실 관측 파일에 관측을 이어붙였다 -- 합성 경로를 주입해 돌린다(단언 무변).
+        "--dispatch-start-store",
+        join(watchDir, "dispatch-start-observations.json"),
       ],
       { encoding: "utf8" },
     );
