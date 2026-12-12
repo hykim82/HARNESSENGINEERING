@@ -11,7 +11,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import child_process from "node:child_process";
-import { join, posix as posixPath, win32 as win32Path } from "node:path";
+import {
+  dirname,
+  join,
+  posix as posixPath,
+  win32 as win32Path,
+} from "node:path";
 import { tmpdir } from "node:os";
 import {
   buildSchedulePlan,
@@ -339,7 +344,15 @@ test(
       "Windows 전용(schtasks/conhost) -- 다른 플랫폼에서는 실행 자체가 성립하지 않는다",
   },
   () => {
-    const watchDir = fs.mkdtempSync(join(tmpdir(), "hyk369-exec-repro-"));
+    // HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 자식 감지기가 감시 폴더의
+    // 부모에서 통제 파일(stop-reasons.json · admission-ledger.json 등)을 읽는데, 그 부모가
+    // 공용 임시 폴더면 남의 파일을 읽는다. (자식이 `--repo-root` 로 이 저장소(ROOT)를 도는 것은
+    // plan.commandLine 을 그대로 돌리는 이 칸의 목적이라 그대로 둔다.) 정리는 칸 뒤 부모째.
+    const watchDir = join(
+      fs.mkdtempSync(join(tmpdir(), "hyk369-exec-repro-")),
+      "watch",
+    );
+    fs.mkdirSync(watchDir);
     // ★손으로 인자 배열을 다시 조립하지 않는다 -- 조립 자체가 틀리면
     // 손조립 배열은 여전히 "옳은 모양"으로 남아 이 시험이 그 회귀를 못
     // 잡는다(1차 초안의 결함, 변이로 직접 확인: `--repo-root`/
@@ -438,7 +451,7 @@ test(
       fs.existsSync(lastRunPath) && fs.statSync(lastRunPath).size > 0,
       "last-run.json must exist and be non-empty for the same reason",
     );
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   },
 );
 
