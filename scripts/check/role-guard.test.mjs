@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -628,7 +628,18 @@ test("(41) unset/unknown role x look-alike names stay warn-and-allow (only the e
 });
 
 test("(42) unset/unknown role x cap file spelled several ways is denied (backslash, case, ./, .., //, absolute, git-bash, WSL)", () => {
-  const winRoot = "C:/Users/Administrator/Documents/HARNESSENGINEERING";
+  // HYK-476 slice C (cell 1, name judgement): the root is SYNTHETIC and, by the
+  // two preconditions below, ABSENT -- not this machine's real repository path.
+  // With no cap file under the root the OS identity comparison has nothing to
+  // compare, so every spelling below is decided by the NAME judgement on the dev
+  // PC and on Linux CI alike. The identity judgement is the next test (42b).
+  const winRoot = "C:/Users/hyk476-absent-root/HARNESSENGINEERING";
+  assert.equal(existsSync(winRoot), false, "synthetic root must not exist");
+  assert.equal(
+    existsSync(`${winRoot}/scripts/supervisor/concurrency-cap.json`),
+    false,
+    "synthetic root must have no cap file (so the identity judgement cannot run)",
+  );
   const variants = [
     ["scripts\\supervisor\\concurrency-cap.json", repoRoot],
     ["Scripts/Supervisor/Concurrency-Cap.JSON", repoRoot],
@@ -643,15 +654,12 @@ test("(42) unset/unknown role x cap file spelled several ways is denied (backsla
       winRoot,
     ],
     [
-      `c:/users/administrator/documents/harnessengineering/SCRIPTS/supervisor/concurrency-cap.json`,
+      `${winRoot.toLowerCase()}/SCRIPTS/supervisor/concurrency-cap.json`,
       winRoot,
     ],
+    [`/c${winRoot.slice(2)}/scripts/supervisor/concurrency-cap.json`, winRoot],
     [
-      "/c/Users/Administrator/Documents/HARNESSENGINEERING/scripts/supervisor/concurrency-cap.json",
-      winRoot,
-    ],
-    [
-      "/mnt/c/Users/Administrator/Documents/HARNESSENGINEERING/scripts/supervisor/concurrency-cap.json",
+      `/mnt/c${winRoot.slice(2)}/scripts/supervisor/concurrency-cap.json`,
       winRoot,
     ],
   ];
@@ -665,6 +673,60 @@ test("(42) unset/unknown role x cap file spelled several ways is denied (backsla
         `${role} x ${filePath}`,
       );
     }
+  }
+});
+
+test("(42b) unset/unknown role x cap file under a SYNTHETIC root that really has the cap file: denied by OS file identity (incl. a hard-link alias only identity can see)", () => {
+  // HYK-476 slice C (cell 1, identity judgement): a real temp folder with a real
+  // synthetic scripts/supervisor/concurrency-cap.json. The root is synthetic, so
+  // the dev PC and Linux CI both run the SAME identity judgement here.
+  const root = mkdtempSync(join(tmpdir(), "role-guard-id-")).replace(
+    /\\/g,
+    "/",
+  );
+  try {
+    mkdirSync(`${root}/scripts/supervisor`, { recursive: true });
+    mkdirSync(`${root}/scripts/check`, { recursive: true });
+    const capFile = `${root}/scripts/supervisor/concurrency-cap.json`;
+    writeFileSync(capFile, "{}\n", "utf8");
+    // A different spelling of NO path: a second hard link to the same file. Its
+    // name never equals the cap file's name, so the name judgement alone would
+    // allow it; only the OS identity (dev + ino) can deny it.
+    const alias = `${root}/scripts/check/not-the-cap-name.txt`;
+    linkSync(capFile, alias);
+    assert.equal(existsSync(capFile), true, "synthetic cap file must exist");
+    const variants = [
+      capFile,
+      `${root}/scripts/check/../supervisor/concurrency-cap.json`,
+      `${root}/scripts//supervisor//concurrency-cap.json`,
+      alias,
+    ];
+    if (process.platform === "win32") {
+      // Spellings only a case-insensitive / backslash-aware file system maps to
+      // the same file; on POSIX they are different names (not constructible).
+      variants.push(
+        `${root.replace(/\//g, "\\")}\\scripts\\supervisor\\concurrency-cap.json`,
+        `${root.toUpperCase()}/SCRIPTS/SUPERVISOR/CONCURRENCY-CAP.JSON`,
+      );
+    }
+    for (const filePath of variants) {
+      for (const role of [undefined, "", "ADMIN"]) {
+        const result = checkRoleWrite({ role, filePath, repoRoot: root });
+        assert.equal(result.ok, false, `${role} x ${filePath}`);
+        assert.match(
+          result.reason,
+          /cap 파일은 역할 미설정이면 거부/,
+          `${role} x ${filePath}`,
+        );
+        assert.doesNotMatch(
+          result.reason,
+          /could not be resolved/,
+          `identity judgement must decide, not the unresolved fallback: ${role} x ${filePath}`,
+        );
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
